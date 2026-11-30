@@ -229,12 +229,19 @@ export function Modal({
     if (!sheet || !from || closing.current) return
     resizeAnimation.current?.cancel()
     const to = sheet.offsetHeight
-    if (Math.abs(to - from) <= 1) return
+    const delta = to - from
+    // Animate expansion with compositor-only clip-path so layout never reflows per frame
+    // and sheet.style.transform remains exclusively owned by open/close/drag springs.
+    if (delta <= 2) return
+    const radius = getComputedStyle(sheet).borderRadius || '24px'
     sheet.dataset.resizing = 'true'
     const anim = animateMotion(
       sheet,
-      [{ height: from + 'px' }, { height: to + 'px' }],
-      { duration: 300, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+      [
+        { clipPath: `inset(0 0 ${roundPx(delta)}px 0 round ${radius})` },
+        { clipPath: `inset(0 0 0px 0 round ${radius})` },
+      ],
+      { duration: 240, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
     )
     resizeAnimation.current = anim
     if (!anim) {

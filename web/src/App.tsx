@@ -1,9 +1,8 @@
 import { lazy, Suspense, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLiveQuery } from 'dexie-react-hooks'
-import i18n, {
+import {
   applyLanguagePreference,
-  currentLocale,
   readLanguagePreference,
   type LanguagePreference,
 } from './i18n'
@@ -11,32 +10,20 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
-  ChevronRight,
-  Folder,
-  GripVertical,
   LayoutList,
   Menu,
   MoreHorizontal,
   NotebookPen,
-  Pin,
   Plus,
-  RefreshCw,
   Search,
   Settings as SettingsIcon,
-  SlidersHorizontal,
-  Star,
   StickyNote,
   Trash2,
-  WifiOff,
   X,
-  ArrowLeft,
   ArchiveRestore,
-  ArrowUpDown,
-  LogIn,
   LayoutGrid,
   CalendarDays,
 } from 'lucide-react'
-import { v7 as uuid } from 'uuid'
 const loadEditor = () => import('./editor')
 const NoteEditor = lazy(() => loadEditor().then((m) => ({ default: m.NoteEditor })))
 import { AttachmentContext } from './media'
@@ -44,58 +31,39 @@ import {
   createRecord,
   dbName,
   deleteFolder,
-  emptyDoc,
   initialize,
   NoteDB,
+  purgeLocalRecord,
+  searchRecordIds,
   save,
   sessionRead,
-  textDoc,
 } from './store'
 import { api, SyncEngine, type SyncState } from './sync'
-const Settings = lazy(() => import('./panels').then((m) => ({ default: m.Settings })))
-const HistoryPanel = lazy(() => import('./panels').then((m) => ({ default: m.HistoryPanel })))
-const SharePanel = lazy(() => import('./panels').then((m) => ({ default: m.SharePanel })))
+const Settings = lazy(() => import('./settings/Settings'))
+const HistoryPanel = lazy(() => import('./HistoryPanel'))
+const SharePanel = lazy(() => import('./SharePanel'))
+import { TodoEditor } from './TodoEditor'
+import { Sidebar } from './Sidebar'
+import { FolderModal } from './FolderModal'
+import { persisted, useAppearancePreferences, useWebBackGuard } from './workspace-hooks'
 import { RecordList } from './RecordList'
 import { ContextSheet } from './ContextSheet'
 import { useChromeSelectionGuard, useEvent, useGlassContact, useMediaQuery, usePreventSelection } from './interaction'
 import { SegmentedControl } from './SegmentedControl'
 import { FluidPopover } from './FluidPopover'
 import { FolderPicker } from './ChoiceMenu'
-import { useDrawerMotion, useNavPillMotion, useNoteMotion } from './navigation-motion'
-import { bindSelectionSafeInput, hideKeyboard, useAppViewport } from './input-motion'
+import { useDrawerMotion, useNoteMotion } from './navigation-motion'
+import { hideKeyboard, useAppViewport } from './input-motion'
 import { measureCard, recordElement, type CardOrigin } from './motion'
-import { summarize, sortRecords, moveRecord, type Placement, type SortOrder } from './list-model'
-import { flushEdits, BufferedSave } from './buffered-save'
+import { sortRecords, moveRecord, type Placement, type SortOrder } from './list-model'
+import { flushEdits } from './buffered-save'
 import { Capacitor } from '@capacitor/core'
-import { handleBack, registerBackHandler, installNativeNavigation, setSystemBarTheme } from './native'
-import { ColorDot, Confirm, Empty, IconButton, Modal, SearchField, type ModalHandle } from './ui'
+import { registerBackHandler, installNativeNavigation } from './native'
+import { Confirm, Empty, IconButton, SearchField } from './ui'
 import { useContentMotion } from './content-motion'
-import type { LocalRecord, Module, Session, Value, RecordData, RecordSummary } from './types'
+import type { LocalRecord, Module, Session, Value, RecordSummary } from './types'
 
-const accents: Record<string, string> = {
-  yellow: '#e9c13b',
-  blue: '#81b6ff',
-  green: '#82c7a5',
-  purple: '#bd9cf3',
-}
 const emptySummaries: RecordSummary[] = []
-function dateLabel(s: string, locale: string = currentLocale()) {
-  const d = new Date(s),
-    today = new Date()
-  if (d.toDateString() === today.toDateString())
-    return i18n.t('date.todayTime', {
-      lng: locale,
-      time: d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' }),
-    })
-  return d.toLocaleDateString(locale, { month: 'long', day: 'numeric' })
-}
-function persisted<T>(key: string, fallback: T) {
-  try {
-    return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback
-  } catch {
-    return fallback
-  }
-}
 export default function App() {
   const { t, i18n: i18nInst } = useTranslation()
   const activeLocale = i18nInst.resolvedLanguage || i18nInst.language
@@ -106,11 +74,9 @@ export default function App() {
     ],
     [t],
   )
-  const [session, setSession] = useState<Session | null>(sessionRead),
-    [theme, setTheme] = useState<string>(() => persisted('theme', 'system')),
-    [accent, setAccent] = useState<string>(() => persisted('accent', '#e5bd42')),
-    [motion, setMotion] = useState<boolean>(() => persisted('motion', true)),
-    [language, setLanguageState] = useState<LanguagePreference>(() => readLanguagePreference())
+  const [session, setSession] = useState<Session | null>(sessionRead)
+  const { theme, setTheme, accent, setAccent, motion, setMotion } = useAppearancePreferences()
+  const [language, setLanguageState] = useState<LanguagePreference>(() => readLanguagePreference())
   const setLanguage = useEvent((next: LanguagePreference) => {
     setLanguageState(next)
     applyLanguagePreference(next)
@@ -125,9 +91,7 @@ export default function App() {
     [settings, setSettings] = useState(false),
     [history, setHistory] = useState(false),
     [share, setShare] = useState(false),
-    [folderModal, setFolderModal] = useState<LocalRecord | 'new' | null>(null),
-    [folderName, setFolderName] = useState(''),
-    [folderColor, setFolderColor] = useState('#e5bd42'),
+    [folderModal, setFolderModal] = useState<RecordSummary | 'new' | null>(null),
     [toast, setToast] = useState(''),
     [confirm, setConfirm] = useState<{
       title: string
@@ -152,19 +116,17 @@ export default function App() {
   const db = useMemo(() => new NoteDB(dbName(session)), [session?.user.id, session?.base])
   const engine = useRef<SyncEngine | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  const navRef = useRef<HTMLElement>(null)
   useChromeSelectionGuard()
   usePreventSelection(listRef)
   const detailRef = useRef<HTMLDivElement>(null)
   const listMenuId = useId()
   const listMenuAnchor = useRef<HTMLButtonElement>(null)
-  const folderDialog = useRef<ModalHandle>(null)
   const shellRef = useRef<HTMLDivElement>(null)
   useAppViewport(shellRef)
   const compact = useMediaQuery('(max-width: 1150px)')
   const narrow = useMediaQuery('(max-width: 700px)')
-  const captureList = useContentMotion(listRef, JSON.stringify([db.name, module, filter]))
-  const captureDetail = useContentMotion(detailRef, JSON.stringify([db.name, module, selected]))
+  const captureList = useContentMotion(listRef, `${db.name}\0${module}\0${filter}`)
+  const captureDetail = useContentMotion(detailRef, `${db.name}\0${module}\0${selected ?? ''}`)
   const editorOrigin = useRef<CardOrigin | null>(null)
   const contextOrigin = useRef<CardOrigin | null>(null)
   const navigationRequest = useRef(0)
@@ -187,8 +149,6 @@ export default function App() {
   const drawerActive = useDrawerMotion(drawer, setDrawer, shellRef)
   const editorActive = useNoteMotion(mobileOpen, selected, shellRef, editorOrigin, closeEditor)
   const displayed = useRef<{ space: string; record: LocalRecord } | null>(null)
-  const [systemDark, setSystemDark] = useState(matchMedia('(prefers-color-scheme: dark)').matches)
-  const resolvedTheme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme
   const overview = useLiveQuery(
     async () => ({ space: db.name, rows: await db.summaries.toArray() }),
     [db],
@@ -210,24 +170,12 @@ export default function App() {
   const found = useLiveQuery(
     async () => ({
       space: db.name,
-      rows: query
-        ? (
-            await db.records
-              .where('kind')
-              .equals(module)
-              .filter((r) =>
-                [r.value.title, r.value.plainText, r.value.note]
-                  .join(' ')
-                  .toLocaleLowerCase()
-                  .includes(query),
-              )
-              .toArray()
-          ).map(summarize)
-        : [],
+      module,
+      query,
+      ids: new Set(query ? await searchRecordIds(db, module, query) : []),
     }),
     [db, module, query],
   )
-  const matches = found?.space === db.name ? found.rows : emptySummaries
   const selectedRecord = useLiveQuery(
     async () => ({ space: db.name, id: selected, record: selected ? await db.records.get(selected) : undefined }),
     [db, selected],
@@ -266,7 +214,6 @@ export default function App() {
     .filter((r) => r.kind === 'folder')
     .map((r) => r.id + ':' + r.rev + ':' + r.version)
     .join('|')
-  useNavPillMotion(navRef, `${module}:${filter}:${folderKey}`)
   useGlassContact(motion)
   const nativeBack = useEvent(() => {
     if (drawer && compact) {
@@ -291,9 +238,6 @@ export default function App() {
     }
   }, [])
 
-  // Intercept mobile browser edge-swipe-back (popstate) so swiping back closes the editor/overlay
-  // instead of exiting straight to the browser homepage. Restrict to narrow/coarse touch viewports
-  // so desktop modal closes (e.g. HistoryPanel diff) never trigger async window.history.back() churn.
   const touchBrowser = useMediaQuery('(pointer: coarse)')
   const webBackGuarded =
     !Capacitor.isNativePlatform() &&
@@ -306,39 +250,7 @@ export default function App() {
       !!folderModal ||
       !!contextId ||
       selecting)
-  const webBackGuardedRef = useRef(webBackGuarded)
-  webBackGuardedRef.current = webBackGuarded
-  const pendingGuardPops = useRef(0)
-  useEffect(() => {
-    if (Capacitor.isNativePlatform()) return
-    const onPopState = () => {
-      if (pendingGuardPops.current > 0) {
-        pendingGuardPops.current--
-        return
-      }
-      if (handleBack()) {
-        // If another layer (e.g., mobile editor under a dialog/style panel) remains open, re-arm the guard.
-        queueMicrotask(() => {
-          if (webBackGuardedRef.current && !window.history.state?.yonoteGuard) {
-            window.history.pushState({ yonoteGuard: true }, '')
-          }
-        })
-      }
-    }
-    window.addEventListener('popstate', onPopState)
-    return () => window.removeEventListener('popstate', onPopState)
-  }, [])
-  useEffect(() => {
-    if (Capacitor.isNativePlatform()) return
-    if (webBackGuarded) {
-      if (!window.history.state?.yonoteGuard) {
-        window.history.pushState({ yonoteGuard: true }, '')
-      }
-    } else if (window.history.state?.yonoteGuard) {
-      pendingGuardPops.current++
-      window.history.back()
-    }
-  }, [webBackGuarded])
+  useWebBackGuard(webBackGuarded)
 
   useEffect(() => {
     const flush = () => {
@@ -417,30 +329,6 @@ export default function App() {
     }
   }, [db])
   useEffect(() => {
-    const query = matchMedia('(prefers-color-scheme: dark)')
-    const listener = () => setSystemDark(query.matches)
-    query.addEventListener('change', listener)
-    return () => query.removeEventListener('change', listener)
-  }, [])
-  useEffect(() => {
-    document.documentElement.dataset.theme = resolvedTheme
-    document.documentElement.style.setProperty(
-      '--accent',
-      accents[accent] || (accent.startsWith('#') ? accent : accents.yellow),
-    )
-    document.documentElement.dataset.motion = String(motion)
-    localStorage.setItem('theme', JSON.stringify(theme))
-    localStorage.setItem('accent', JSON.stringify(accent))
-    localStorage.setItem('motion', JSON.stringify(motion))
-    document
-      .querySelector('meta[name="theme-color"]')
-      ?.setAttribute(
-        'content',
-        document.documentElement.dataset.theme === 'light' ? '#f9faf8' : '#0b0d0e',
-      )
-  }, [theme, resolvedTheme, accent, motion])
-  useEffect(() => setSystemBarTheme(resolvedTheme === 'light'), [resolvedTheme])
-  useEffect(() => {
     if (!toast) return
     const t = setTimeout(() => setToast(''), 2100)
     return () => clearTimeout(t)
@@ -476,7 +364,8 @@ export default function App() {
     return true
   }
   const visible = useMemo(() => sortRecords(
-    (query ? matches : items).filter((r) => {
+    items.filter((r) => {
+      if (query && (found?.space !== db.name || found.module !== module || found.query !== query || !found.ids.has(r.id))) return false
       if (r.kind !== module) return false
       if (filter === 'trash') return !!r.deletedAt
       if (r.deletedAt) return false
@@ -495,7 +384,7 @@ export default function App() {
     }),
     sort as SortOrder,
     activeLocale,
-  ), [query, matches, items, filter, module, sort, activeLocale])
+  ), [query, found, db.name, items, filter, module, sort, activeLocale])
   const label =
     filter === 'all'
       ? t(module === 'note' ? 'nav.allNotes' : 'nav.allTodos')
@@ -563,22 +452,28 @@ export default function App() {
       })
       return
     }
+    const request = ++navigationRequest.current
+    let record: LocalRecord | undefined
+    try {
+      if (module === 'note') await loadEditor()
+      record = await db.records.get(id)
+    } catch (error) {
+      notify(t('common.openFailed', { message: (error as Error).message }))
+      return
+    }
+    if (request !== navigationRequest.current || !record || record.deletedAt || record.value.purged) return
+    try {
+      await flushEdits()
+    } catch (error) {
+      notify(t('common.saveFailedKeepPage', { message: (error as Error).message }))
+      return
+    }
+    if (request !== navigationRequest.current) return
+    loadedSelection.current = { space: db.name, record }
+    if (id !== selected) engine.current?.schedule(150)
     setHistory(false)
     setShare(false)
     setContextId(null)
-    const request = ++navigationRequest.current
-    try {
-      await Promise.all([
-        flushEdits().catch(() => {}),
-        module === 'note' ? loadEditor() : undefined,
-      ])
-      if (id !== selected) engine.current?.schedule(150)
-      const record = await db.records.get(id)
-      if (request !== navigationRequest.current || !record || record.deletedAt || record.value.purged) return
-      loadedSelection.current = { space: db.name, record }
-    } catch {
-      return
-    }
     const source = recordElement(id)
     editorOrigin.current = customOrigin || (source ? measureCard(source) : null)
     if (!narrow && id !== selected) captureDetail()
@@ -606,10 +501,8 @@ export default function App() {
     setSelecting(false)
     setChecked(new Set())
   }
-  function editFolder(f: LocalRecord | 'new') {
+  function editFolder(f: RecordSummary | 'new') {
     setFolderModal(f)
-    setFolderName(f === 'new' ? '' : f.value.name || '')
-    setFolderColor(f === 'new' ? '#e5bd42' : f.value.color || '#e5bd42')
   }
   async function batch(action: 'trash' | 'restore' | 'move', folderId = '') {
     for (const id of checked) {
@@ -640,19 +533,7 @@ export default function App() {
         await engine.current?.run()
         await api(session, '/api/records/' + r.id, { method: 'DELETE' })
       }
-      await db.transaction('rw', db.records, db.summaries, db.outbox, db.attachments, async () => {
-        await db.records.delete(r.id)
-        await db.summaries.delete(r.id)
-        await db.outbox.delete(r.id)
-        const remaining = await db.records.toArray()
-        const references = remaining
-          .map((item) => JSON.stringify(item.value.content || {}))
-          .join('')
-        const files = await db.attachments.where('noteId').equals(r.id).toArray()
-        for (const file of files) {
-          if (!references.includes(file.id)) await db.attachments.delete(file.id)
-        }
-      })
+      await purgeLocalRecord(db, r.id)
       setSelected(null)
       engine.current?.schedule()
       notify(t('list.purged'))
@@ -663,7 +544,7 @@ export default function App() {
   const reorder = useEvent(async (source: string, target: string, placement: Placement) => {
     if (sort !== 'manual' || source === target || filter === 'trash') return false
     try {
-      const changed = await db.transaction('rw', db.records, db.summaries, db.outbox, async () => {
+      const changed = await db.transaction('rw', db.records, db.summaries, db.search, db.outbox, async () => {
         const items = sortRecords((await db.summaries.toArray()).filter((record) =>
           record.kind === module && !record.deletedAt && !record.value.purged), 'manual', activeLocale)
         const ordered = moveRecord(items, source, target, placement)
@@ -736,118 +617,22 @@ export default function App() {
             onClick={() => setDrawer(false)}
           />
         )}
-        <aside className={'sidebar ' + (drawer ? 'open' : '')}>
-          <div className="brand">
-            <span className="brand-icon">
-              <StickyNote size={23} />
-            </span>
-            <span>
-              {t('app.name')}
-            </span>
-            <IconButton
-              className="drawer-close"
-              label={t('nav.collapseSidebar')}
-              onClick={() => setDrawer(false)}
-            >
-              <X size={20} />
-            </IconButton>
-          </div>
-
-          <nav ref={navRef} aria-label={t('nav.sidebarAria')}>
-            <span className="nav-active-pill" aria-hidden="true" />
-            <button
-              className={'nav-row ' + (filter === 'all' ? 'selected' : '')}
-              aria-current={filter === 'all' || undefined}
-              onClick={() => nav('all')}
-            >
-              {module === 'note' ? <NotebookPen /> : <CheckCircle2 />}
-              <span>{t(module === 'note' ? 'nav.allNotes' : 'nav.allTodos')}</span>
-              <small>{counts.all}</small>
-            </button>
-            {module === 'note' ? (
-              <button
-                className={'nav-row ' + (filter === 'starred' ? 'selected' : '')}
-                aria-current={filter === 'starred' || undefined}
-                onClick={() => nav('starred')}
-              >
-                <Star />
-                <span>{t('nav.starred')}</span>
-                <small>{counts.starred}</small>
-              </button>
-            ) : (
-              <button
-                className={'nav-row ' + (filter === 'done' ? 'selected' : '')}
-                aria-current={filter === 'done' || undefined}
-                onClick={() => nav('done')}
-              >
-                <CheckCheck />
-                <span>{t('nav.done')}</span>
-                <small>{counts.done}</small>
-              </button>
-            )}
-            <button
-              className={'nav-row ' + (filter === 'trash' ? 'selected' : '')}
-              aria-current={filter === 'trash' || undefined}
-              onClick={() => nav('trash')}
-            >
-              <Trash2 />
-              <span>{t('nav.trash')}</span>
-              <small>{counts.trash}</small>
-            </button>
-            <div className="folder-heading">
-              <span>{t('nav.folders')}</span>
-              <IconButton label={t('nav.newFolder')} onClick={() => editFolder('new')}>
-                <Plus size={16} />
-              </IconButton>
-            </div>
-            <button
-              className={'nav-row ' + (filter === '' ? 'selected' : '')}
-              aria-current={filter === '' || undefined}
-              onClick={() => nav('')}
-            >
-              <Folder className="accent" />
-              <span>{t('common.default')}</span>
-              <small>{counts.byFolder.get('') ?? 0}</small>
-            </button>
-            {folders.map((f) => (
-              <div className="folder-row" key={f.id}>
-                <button
-                  className={'nav-row ' + (filter === f.id ? 'selected' : '')}
-                  aria-current={filter === f.id || undefined}
-                  onClick={() => nav(f.id)}
-                >
-                  <Folder style={{ color: f.value.color }} />
-                  <span>{f.value.name}</span>
-                  <small>{counts.byFolder.get(f.id) ?? 0}</small>
-                </button>
-                <button
-                  className="folder-edit"
-                  aria-label={t('nav.editFolderAria', { name: f.value.name })}
-                  onClick={() => editFolder(f)}
-                >
-                  <MoreHorizontal size={16} />
-                </button>
-              </div>
-            ))}
-          </nav>
-          <div className="sidebar-bottom">
-            <button className="account-button" onClick={() => setSettings(true)}>
-              <span className="avatar">
-                {session?.user.username.slice(0, 1).toUpperCase() || 'Y'}
-              </span>
-              <span className="account-copy">
-                {session?.user.username || t('common.localSpace')}
-                <small>{session && <span className={'status-dot ' + sync.status} />}{syncLabel}</small>
-              </span>
-              {!session && <SettingsIcon size={18} />}
-            </button>
-            {session && (
-              <IconButton label={t('nav.syncNow')} onClick={() => void engine.current?.run()}>
-                <RefreshCw size={16} className={sync.status === 'syncing' ? 'spin' : ''} />
-              </IconButton>
-            )}
-          </div>
-        </aside>
+        <Sidebar
+          open={drawer}
+          module={module}
+          filter={filter}
+          folders={folders}
+          folderKey={folderKey}
+          counts={counts}
+          session={session}
+          sync={sync}
+          syncLabel={syncLabel}
+          onClose={() => setDrawer(false)}
+          onSelectFilter={(id) => void nav(id)}
+          onEditFolder={editFolder}
+          onOpenSettings={() => setSettings(true)}
+          onSyncNow={() => void engine.current?.run()}
+        />
         <main className="list-pane" inert={(mobileOpen && narrow) || (drawer && compact)}>
           <header className="list-top">
             <IconButton
@@ -1015,7 +800,7 @@ export default function App() {
                 selected={selected}
                 trash={filter === 'trash'}
                 folderNames={folderNames}
-                transitionKey={`${module}:${filter}:${view}`}
+                transitionKey={view}
                 onOpen={choose}
                 onContext={openContext}
                 onDone={toggleDone}
@@ -1159,76 +944,25 @@ export default function App() {
           )}
         </Suspense>
         {folderModal && (
-          <Modal
-            ref={folderDialog}
-            title={t(folderModal === 'new' ? 'folders.newTitle' : 'folders.editTitle')}
+          <FolderModal
+            key={folderModal === 'new' ? 'new' : folderModal.id}
+            folder={folderModal}
+            module={module}
+            onSave={(id, patch) => update(id, 'folder', patch)}
+            onRequestDelete={(id, dismiss) =>
+              setConfirm({
+                title: t('folders.deleteConfirmTitle'),
+                text: t('folders.deleteConfirmText'),
+                action: t('folders.deleteButton'),
+                run: () => {
+                  void deleteFolder(db, id).then(() => engine.current?.schedule())
+                  dismiss()
+                  setFilter('all')
+                },
+              })
+            }
             onClose={() => setFolderModal(null)}
-          >
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (!folderName.trim()) return
-                const id = folderModal === 'new' ? uuid() : folderModal.id
-                await update(id, 'folder', {
-                  name: folderName.trim(),
-                  module,
-                  color: folderColor,
-                  sort: folderModal === 'new' ? Date.now() : folderModal.value.sort,
-                })
-                folderDialog.current?.dismiss()
-              }}
-            >
-              <label className="form-field">
-                {t('folders.nameLabel')}
-                <input
-                  autoFocus
-                  required
-                  maxLength={50}
-                  value={folderName}
-                  onChange={(e) => setFolderName(e.target.value)}
-                  placeholder={t('folders.namePlaceholder')}
-                />
-              </label>
-              <div className="color-options">
-                {['#e5bd42', '#e6839a', '#79b8d2', '#82c7a5', '#bd9cf3'].map((c) => (
-                  <ColorDot
-                    key={c}
-                    color={c}
-                    label={t('folders.colorAria', { color: c })}
-                    selected={folderColor === c}
-                    onClick={() => setFolderColor(c)}
-                  />
-                ))}
-              </div>
-              <div className="button-row">
-                {folderModal !== 'new' && (
-                  <button
-                    type="button"
-                    className="text-danger secondary"
-                    onClick={() =>
-                      setConfirm({
-                        title: t('folders.deleteConfirmTitle'),
-                        text: t('folders.deleteConfirmText'),
-                        action: t('folders.deleteButton'),
-                        run: () => {
-                          void deleteFolder(db, folderModal.id).then(() =>
-                            engine.current?.schedule(),
-                          )
-                          folderDialog.current?.dismiss()
-                          setFilter('all')
-                        },
-                      })
-                    }
-                  >
-                    {t('folders.deleteButton')}
-                  </button>
-                )}
-                <button className="primary" type="submit">
-                  {t('common.save')}
-                </button>
-              </div>
-            </form>
-          </Modal>
+          />
         )}
         {confirm && (
           <Confirm
@@ -1248,150 +982,5 @@ export default function App() {
         )}
       </div>
     </AttachmentContext.Provider>
-  )
-}
-
-function TodoEditor({
-  record,
-  folders,
-  onBack,
-  onUpdate,
-  onDelete,
-}: {
-  record: LocalRecord
-  folders: LocalRecord[]
-  onBack: () => void
-  onUpdate: (p: Partial<Value>, baseVersion?: number) => Promise<void>
-  onDelete: () => void
-}) {
-  const { t, i18n: i18nInst } = useTranslation()
-  const activeLocale = i18nInst.resolvedLanguage || i18nInst.language
-  const [draft, setDraft] = useState({
-    title: record.value.title || '',
-    note: record.value.note || '',
-  })
-  const latest = useRef(draft)
-  latest.current = draft
-  const updateRef = useRef(onUpdate)
-  updateRef.current = onUpdate
-  const base = useRef(record.version)
-  const recordRef = useRef(record)
-  recordRef.current = record
-  const titleEl = useRef<HTMLInputElement>(null)
-  const noteEl = useRef<HTMLTextAreaElement>(null)
-  useEffect(() => {
-    const cleanups: (() => void)[] = []
-    if (titleEl.current) cleanups.push(bindSelectionSafeInput(titleEl.current))
-    if (noteEl.current) cleanups.push(bindSelectionSafeInput(noteEl.current))
-    return () => cleanups.forEach((fn) => fn())
-  }, [record.id])
-  const writer = useMemo(
-    () =>
-      new BufferedSave(
-        () => updateRef.current(latest.current, base.current),
-        () => {},
-      ),
-    [record.id],
-  )
-  useEffect(
-    () => () => {
-      void writer.dispose().catch(() => {})
-    },
-    [writer],
-  )
-  useEffect(() => {
-    if (
-      record.version > base.current &&
-      (record.value.title || '') === latest.current.title &&
-      (record.value.note || '') === latest.current.note
-    ) {
-      base.current = record.version
-    }
-    if (!record.dirty && !writer.hasPending) {
-      const value = { title: record.value.title || '', note: record.value.note || '' }
-      latest.current = value
-      base.current = record.version
-      setDraft(value)
-    }
-  }, [record.version, record.dirty])
-  function change(patch: Partial<typeof draft>) {
-    if (!writer.hasPending) base.current = recordRef.current.version
-    latest.current = { ...latest.current, ...patch }
-    setDraft(latest.current)
-    writer.schedule()
-  }
-  const back = () =>
-    void writer
-      .flush()
-      .then(onBack)
-      .catch(() => {})
-  return (
-    <section className="editor-pane" aria-label={t('todo.editorAria')}>
-      <header className="editor-nav">
-        <IconButton className="editor-back" label={t('todo.backToList')} onClick={back}>
-          <ArrowLeft size={21} />
-        </IconButton>
-        <span className="editor-breadcrumb">{t('todo.breadcrumb')}</span>
-        <div className="editor-actions">
-          <IconButton label={t('editor.moveToTrash')} onClick={onDelete}>
-            <Trash2 size={19} />
-          </IconButton>
-          <IconButton className="mobile-done" label={t('editor.doneEditing')} onClick={back}>
-            <Check size={21} />
-          </IconButton>
-        </div>
-      </header>
-      <div className="editor-scroll todo-scroll" data-motion-scroll="">
-        <div className="todo-detail">
-          <div className="todo-title-row">
-            <button
-              type="button"
-              className="task-status"
-              aria-pressed={!!record.value.done}
-              aria-label={t(record.value.done ? 'todo.markIncomplete' : 'todo.markComplete')}
-              onClick={() =>
-                void onUpdate({
-                  done: !record.value.done,
-                  doneAt: !record.value.done ? new Date().toISOString() : null,
-                }).catch(() => {})
-              }
-            >
-              <span><Check size={15} strokeWidth={2.6} /></span>
-            </button>
-            <input
-              ref={titleEl}
-              autoFocus={!record.value.title && !record.value.note && matchMedia('(min-width: 701px)').matches}
-              aria-label={t('todo.titleAria')}
-              className="note-title"
-              placeholder={t('todo.titlePlaceholder')}
-              maxLength={500}
-              value={draft.title}
-              onChange={(e) => change({ title: e.target.value })}
-            />
-          </div>
-          <div className="note-meta">
-            <FolderPicker label={t('todo.folderAria')} folders={folders} value={record.value.folderId || ''}
-              onChange={(folderId) => void onUpdate({ folderId }).catch(() => {})} />
-            <span>
-              {record.value.done
-                ? t('date.completedAt', {
-                    time: dateLabel(record.value.doneAt || record.updatedAt, activeLocale),
-                  })
-                : t('date.createdAt', {
-                    time: dateLabel(record.value.createdAt || record.updatedAt, activeLocale),
-                  })}
-            </span>
-          </div>
-          <textarea
-            ref={noteEl}
-            aria-label={t('todo.noteAria')}
-            className="todo-notes"
-            placeholder={t('todo.notePlaceholder')}
-            value={draft.note}
-            onChange={(e) => change({ note: e.target.value })}
-          />
-        </div>
-      </div>
-    </section>
   )
 }

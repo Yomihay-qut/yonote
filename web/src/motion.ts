@@ -15,6 +15,10 @@ export const clamp = (n: number, min = 0, max = 1) => Math.min(max, Math.max(min
 export const mix = (a: number, b: number, p: number) => a + (b - a) * p
 export const roundPx = (n: number) => Math.round(n * 100) / 100
 export const roundUnit = (n: number) => Math.round(n * 1000) / 1000
+export function sampleVelocity(prev: number, delta: number, dtMs: number, scale: number, maxAbs: number) {
+  const instant = (delta * 1000) / (Math.max(1, dtMs) * Math.max(1, scale))
+  return clamp(prev * 0.35 + instant * 0.65, -maxAbs, maxAbs)
+}
 export function rubberBand(distance: number, max = 32, stiffness = 64): number {
   if (distance >= 0) return distance
   const abs = Math.abs(distance)

@@ -1,7 +1,8 @@
 import 'fake-indexeddb/auto'
-import { afterEach, describe, expect, it } from 'vitest'
-import { applyPull, applyReceipt, dbName, deleteFolder, initialize, NoteDB, save } from './store'
-import type { RecordData, Session } from './types'
+import Dexie from 'dexie'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { applyPull, applyReceipt, dbName, deleteFolder, initialize, NoteDB, purgeLocalRecord, save, searchRecordIds } from './store'
+import type { Doc, RecordData, Session } from './types'
 
 const opened: NoteDB[] = []
 function database(suffix = '') {
@@ -42,6 +43,7 @@ describe('durable outbox acknowledgement', () => {
     const next = (await db.outbox.get('note-one'))!
     expect(local.value.title).toBe('上传期间继续写')
     expect(local.value.plainText).toBe('第二次本机编辑')
+    expect(await searchRecordIds(db, 'note', '第二次')).toEqual(['note-one'])
     expect(local.dirty).toBe(1)
     expect(local.version).toBe(11)
     expect(local.rev).toBe(newer.rev)
@@ -75,6 +77,7 @@ describe('durable outbox acknowledgement', () => {
       value: { title: '本机内容' },
     })
     expect(await db.records.get('conflict-copy')).toMatchObject({ ...conflict, dirty: 0 })
+    expect(await searchRecordIds(db, 'note', '冲突副本')).toEqual(['conflict-copy'])
     await save(db, 'conflict-copy', 'note', { title: '手动合并后' })
     expect((await db.records.get('note-one'))?.value.title).toBe('本机内容')
     expect((await db.outbox.get('conflict-copy'))?.base).toBe(8)
@@ -116,6 +119,7 @@ describe('incremental pull', () => {
     const invalid = { ...record('invalid-note', 5), id: undefined } as unknown as RecordData
     await expect(applyPull(db, [record('new-note', 4), invalid], 5)).rejects.toBeDefined()
     expect(await db.records.get('new-note')).toBeUndefined()
+    expect(await db.search.get('new-note')).toBeUndefined()
     expect((await db.records.get('kept-note'))?.version).toBe(3)
     expect((await db.meta.get('cursor'))?.value).toBe(3)
   })
@@ -221,5 +225,92 @@ describe('content-hash deduplication and compact receipts', () => {
     // Even if a stale baseVersion (e.g. 5) is passed, persisted ownAckedVersion floor keeps base >= 20.
     await save(db, 'compact-note', 'note', { title: '继续编辑' }, undefined, 5)
     expect((await db.outbox.get('compact-note'))?.base).toBe(20)
+  })
+})
+
+
+describe('local search projection', () => {
+  it.each([1, 2])('upgrades a v%i database across pages with full text, trash and todo memos', async (version) => {
+    const db = database()
+    const old = new Dexie(db.name)
+    old.version(1).stores({
+      records: 'id,kind,dirty,updatedAt', outbox: 'id,opId',
+      attachments: 'id,noteId,uploaded', meta: 'key',
+    })
+    if (version === 2) old.version(2).stores({ summaries: 'id,kind,updatedAt' })
+    const notes = Array.from({ length: 35 }, (_, i) => ({
+      ...record(String(i)), dirty: 0, rev: 1, deletedAt: timestamp,
+      value: { title: '旧记录', plainText: '文'.repeat(161) + '尾', content: { type: 'doc' } },
+    }))
+    await old.table('records').bulkPut([...notes, {
+      ...record('todo'), kind: 'todo', dirty: 1, rev: 2, value: { title: '待办', note: 'Memo 尾' },
+    }])
+    old.close()
+    expect(await searchRecordIds(db, 'note', '尾')).toHaveLength(35)
+    expect(await searchRecordIds(db, 'todo', 'memo 尾')).toEqual(['todo'])
+    expect(await db.search.get('0')).toEqual({ id: '0', kind: 'note', text: '旧记录 ' + '文'.repeat(161) + '尾 ' })
+    expect((await db.records.get('0'))?.deletedAt).toBe(timestamp)
+    if (version === 1) expect(await db.summaries.count()).toBe(36)
+  })
+
+  it('replaces projected text on save, acknowledgement and pull', async () => {
+    const db = database()
+    await save(db, 'one', 'note', { plainText: 'a'.repeat(300) + '尾' })
+    expect((await db.summaries.get('one'))?.value.plainText).toHaveLength(160)
+    expect(await searchRecordIds(db, 'note', '尾')).toEqual(['one'])
+    const sent = (await db.outbox.get('one'))!
+    await applyReceipt(db, sent, { opId: sent.opId, record: record('one', 2, '回执') })
+    expect(await searchRecordIds(db, 'note', '尾')).toEqual([])
+    expect(await searchRecordIds(db, 'note', '回执')).toEqual(['one'])
+    await applyPull(db, [record('one', 3, '远端')], 3)
+    expect(await searchRecordIds(db, 'note', '回执')).toEqual([])
+    expect(await searchRecordIds(db, 'note', '远端')).toEqual(['one'])
+  })
+})
+
+describe('permanent local deletion', () => {
+  it('skips scanning other documents when the note owns no attachments', async () => {
+    const db = database()
+    await save(db, 'one', 'note', { title: 'only' })
+    const scan = vi.spyOn(db.records, 'where')
+    await purgeLocalRecord(db, 'one')
+    expect(scan).not.toHaveBeenCalled()
+    expect(await db.records.count()).toBe(0)
+    expect(await db.search.count()).toBe(0)
+    expect(await db.summaries.count()).toBe(0)
+    expect(await db.outbox.count()).toBe(0)
+  })
+
+  it('rehomes exact node references, preferring uploadable notes and preserving trash and conflict copies', async () => {
+    const db = database()
+    const ids = ['shared', 'shared-long', 'trash-only', 'dirty-only', 'text-only', 'other-node', 'gone']
+    const image = (id: string): Doc => ({ type: 'image', attrs: { attachmentId: id } })
+    const doc = (...children: Doc[]): Doc => ({ type: 'doc', content: [{ type: 'blockquote', content: children }] })
+    await save(db, 'deleted', 'note', { content: doc(...ids.map(image)) }, timestamp)
+    await db.attachments.bulkPut(ids.map((id) => ({ id, noteId: 'deleted', mime: 'x', name: id, size: 42, uploaded: 0 })))
+    await save(db, 'a-trash', 'note', { content: doc(image('trash-only'), image('dirty-only'), image('shared-long')) }, timestamp)
+    await save(db, 'b-dirty', 'note', { content: doc(image('dirty-only'), image('shared-long')) })
+    const clean = record('z-conflict', 7)
+    clean.value.content = doc({ type: 'attachment', attrs: { attachmentId: 'shared-long' } },
+      { type: 'text', text: 'text-only shared' }, { type: 'paragraph', attrs: { attachmentId: 'other-node' } })
+    await applyPull(db, [clean, { ...record('purged'), value: { purged: true, content: doc(image('gone')) } }], 7)
+    await purgeLocalRecord(db, 'deleted')
+    const owners = (await db.attachments.toArray()).map(({ id, noteId, uploaded, size }) => [id, noteId, uploaded, size])
+    expect(owners).toEqual([
+      ['dirty-only', 'b-dirty', 0, 42], ['shared-long', 'z-conflict', 0, 42], ['trash-only', 'a-trash', 0, 42],
+    ])
+    expect(await db.records.get('deleted')).toBeUndefined()
+    expect(await db.search.get('deleted')).toBeUndefined()
+  })
+
+  it('rolls back deletion when attachment reassignment fails', async () => {
+    const db = database()
+    await save(db, 'old', 'note', { title: 'draft' })
+    await save(db, 'new', 'note', { content: { type: 'image', attrs: { attachmentId: 'photo' } } })
+    await db.attachments.put({ id: 'photo', noteId: 'old', mime: 'image/png', name: '', size: 1, uploaded: 0 })
+    db.attachments.hook('updating', () => { throw Error('write failed') })
+    await expect(purgeLocalRecord(db, 'old')).rejects.toThrow('write failed')
+    for (const table of [db.records, db.summaries, db.search, db.outbox]) expect(await table.get('old')).toBeDefined()
+    expect((await db.attachments.get('photo'))?.noteId).toBe('old')
   })
 })

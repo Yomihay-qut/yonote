@@ -152,7 +152,7 @@ func openApp(dir, web, origin string) (*app, error) {
  CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,user_id TEXT NOT NULL,record TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS changes_user_seq ON changes(user_id,seq);
  CREATE TABLE IF NOT EXISTS receipts(user_id TEXT NOT NULL,op_id TEXT NOT NULL,response TEXT NOT NULL,created TEXT NOT NULL DEFAULT '',PRIMARY KEY(user_id,op_id));
- CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,note_id TEXT NOT NULL,created TEXT NOT NULL,record TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,note_id TEXT NOT NULL,created TEXT NOT NULL,record TEXT NOT NULL,source TEXT NOT NULL DEFAULT 'user',version INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS history_note ON history(user_id,note_id,created);
  CREATE TABLE IF NOT EXISTS blobs(user_id TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,mime TEXT NOT NULL,PRIMARY KEY(user_id,hash));
  CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,note_id TEXT NOT NULL,hash TEXT NOT NULL,filename TEXT NOT NULL);
@@ -198,6 +198,12 @@ func migrateSyncSchema(db *sql.DB) error {
 		return e
 	}
 	if e := ensureColumn(db, "receipts", "created", "TEXT NOT NULL DEFAULT ''"); e != nil {
+		return e
+	}
+	if e := ensureColumn(db, "history", "source", "TEXT NOT NULL DEFAULT 'user'"); e != nil {
+		return e
+	}
+	if e := ensureColumn(db, "history", "version", "INTEGER NOT NULL DEFAULT 0"); e != nil {
 		return e
 	}
 	// Preserve monotonic cursor continuity across existing deployments by inheriting the highest historical seq/version.
@@ -263,11 +269,30 @@ func fail(w http.ResponseWriter, e error) {
 
 type handler func(http.ResponseWriter, *http.Request, user) error
 
+// Activity timestamps have minute precision. Authentication still reads the live credential on every request.
+func activityDue(last string) bool {
+	at, err := time.Parse(time.RFC3339Nano, last)
+	return err != nil || time.Since(at) >= time.Minute
+}
+
+func (a *app) loadUsage(u *user) error {
+	return a.db.QueryRow("SELECT COALESCE(sum(size),0) FROM blobs WHERE user_id=?", u.ID).Scan(&u.Used)
+}
+
+func (a *app) me(w http.ResponseWriter, r *http.Request, u user) error {
+	if err := a.loadUsage(&u); err != nil {
+		return err
+	}
+	output(w, 200, u)
+	return nil
+}
 func (a *app) auth(admin bool, h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		var u user
-		e := a.db.QueryRow(`SELECT u.id,u.username,u.admin,u.quota,u.disabled,COALESCE((SELECT sum(size) FROM blobs WHERE user_id=u.id),0) FROM users u JOIN devices d ON d.user_id=u.id WHERE d.token=?`, hashToken(token)).Scan(&u.ID, &u.Username, &u.Admin, &u.Quota, &u.Disabled, &u.Used)
+		digest := hashToken(token)
+		var lastSeen string
+		e := a.db.QueryRow(`SELECT u.id,u.username,u.admin,u.quota,u.disabled,d.last_seen FROM users u JOIN devices d ON d.user_id=u.id WHERE d.token=?`, digest).Scan(&u.ID, &u.Username, &u.Admin, &u.Quota, &u.Disabled, &lastSeen)
 		if e != nil || u.Disabled {
 			fail(w, apiError{401, "登录已失效，请重新连接账号"})
 			return
@@ -276,7 +301,9 @@ func (a *app) auth(admin bool, h handler) http.HandlerFunc {
 			fail(w, apiError{403, "需要管理员权限"})
 			return
 		}
-		a.db.Exec("UPDATE devices SET last_seen=? WHERE token=?", now(), hashToken(token))
+		if activityDue(lastSeen) {
+			_, _ = a.db.Exec("UPDATE devices SET last_seen=? WHERE token=? AND last_seen=?", now(), digest, lastSeen)
+		}
 		if e = h(w, r, u); e != nil {
 			fail(w, e)
 		}
@@ -290,7 +317,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/setup", a.setupStatus)
 	mux.HandleFunc("POST /api/setup", a.setup)
 	mux.HandleFunc("POST /api/login", a.login)
-	mux.HandleFunc("GET /api/me", a.auth(false, func(w http.ResponseWriter, r *http.Request, u user) error { output(w, 200, u); return nil }))
+	mux.HandleFunc("GET /api/me", a.auth(false, a.me))
 	mux.HandleFunc("POST /api/sync", a.auth(false, a.push))
 	mux.HandleFunc("GET /api/changes", a.auth(false, a.pull))
 	mux.HandleFunc("GET /api/search", a.auth(false, a.search))
@@ -313,6 +340,8 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/agent/folders", a.authAgent("read", a.httpAgentFolders))
 	mux.HandleFunc("GET /api/agent/notes", a.authAgent("read", a.httpAgentListNotes))
 	mux.HandleFunc("GET /api/agent/notes/{id}", a.authAgent("read", a.httpAgentReadNote))
+	mux.HandleFunc("GET /api/agent/notes/{id}/history", a.authAgent("read", a.httpAgentNoteHistory))
+	mux.HandleFunc("GET /api/agent/notes/{id}/diff", a.authAgent("read", a.httpAgentNoteDiff))
 	mux.HandleFunc("POST /api/agent/notes", a.authAgent("write", a.httpAgentCreateNote))
 	mux.HandleFunc("PATCH /api/agent/notes/{id}", a.authAgent("write", a.httpAgentUpdateNote))
 	mux.HandleFunc("POST /api/agent/notes/{id}/append", a.authAgent("write", a.httpAgentAppendNote))
@@ -514,6 +543,10 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	e := a.db.QueryRow("SELECT id,username,pass,admin,quota,disabled FROM users WHERE username=?", strings.TrimSpace(in.Username)).Scan(&u.ID, &u.Username, &pass, &u.Admin, &u.Quota, &u.Disabled)
 	if e != nil || !passwordOK(in.Password, pass) || u.Disabled {
 		fail(w, apiError{401, "账号或密码错误"})
+		return
+	}
+	if e = a.loadUsage(&u); e != nil {
+		fail(w, e)
 		return
 	}
 	token := randomToken()
@@ -841,24 +874,7 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 				return e
 			}
 			if v.Kind == "note" && v.DeletedAt == nil && (oe == sql.ErrNoRows || stringValue(old.Value, "title") != stringValue(v.Value, "title") || !jsonEqual(old.Value["content"], v.Value["content"])) {
-				// Keep the first snapshot in a five-minute window and its latest revision, so a restore always has an earlier point.
-				var hid, created string
-				he := tx.QueryRow("SELECT id,created FROM history WHERE user_id=? AND note_id=? ORDER BY created DESC LIMIT 1", u.ID, v.ID).Scan(&hid, &created)
-				raw, _ := json.Marshal(v)
-				stamp := now()
-				ct, _ := time.Parse(time.RFC3339Nano, created)
-				var count int
-				tx.QueryRow("SELECT count(*) FROM history WHERE user_id=? AND note_id=?", u.ID, v.ID).Scan(&count)
-				if he == nil && time.Since(ct) < 5*time.Minute && count > 1 {
-					_, e = tx.Exec("UPDATE history SET record=? WHERE id=?", string(raw), hid)
-				} else {
-					_, e = tx.Exec("INSERT INTO history(id,user_id,note_id,created,record) VALUES(?,?,?,?,?)", randomID(), u.ID, v.ID, stamp, string(raw))
-				}
-				if e != nil {
-					return e
-				}
-				_, e = tx.Exec("DELETE FROM history WHERE user_id=? AND note_id=? AND id NOT IN (SELECT id FROM history WHERE user_id=? AND note_id=? ORDER BY created DESC LIMIT 50)", u.ID, v.ID, u.ID, v.ID)
-				if e != nil {
+				if e = a.recordNoteHistory(tx, u.ID, v, "user"); e != nil {
 					return e
 				}
 			}
@@ -976,19 +992,68 @@ func (a *app) pull(w http.ResponseWriter, r *http.Request, u user) error {
 	output(w, 200, map[string]any{"records": out, "cursor": cursor, "more": len(out) == 500})
 	return nil
 }
+func (a *app) recordNoteHistory(tx *sql.Tx, uid string, v record, source string) error {
+	if source == "" {
+		source = "user"
+	}
+	// Preserve actor boundaries (user vs agent) and all agent writes as distinct commits,
+	// while coalescing rapid consecutive user sync edits inside a 5-minute window after the initial snapshot.
+	var hid, created, prevSource string
+	he := tx.QueryRow(
+		"SELECT id,created,COALESCE(NULLIF(source,''),'user') FROM history WHERE user_id=? AND note_id=? ORDER BY created DESC, rowid DESC LIMIT 1",
+		uid, v.ID,
+	).Scan(&hid, &created, &prevSource)
+	raw, _ := json.Marshal(v)
+	stamp := now()
+	ct, _ := time.Parse(time.RFC3339Nano, created)
+	var count int
+	_ = tx.QueryRow("SELECT count(*) FROM history WHERE user_id=? AND note_id=?", uid, v.ID).Scan(&count)
+	var e error
+	if source == "user" && he == nil && prevSource == "user" && time.Since(ct) < 5*time.Minute && count > 1 {
+		_, e = tx.Exec("UPDATE history SET record=?, version=? WHERE id=?", string(raw), v.Version, hid)
+	} else {
+		_, e = tx.Exec(
+			"INSERT INTO history(id,user_id,note_id,created,record,source,version) VALUES(?,?,?,?,?,?,?)",
+			randomID(), uid, v.ID, stamp, string(raw), source, v.Version,
+		)
+	}
+	if e != nil {
+		return e
+	}
+	_, e = tx.Exec(
+		"DELETE FROM history WHERE user_id=? AND note_id=? AND id NOT IN (SELECT id FROM history WHERE user_id=? AND note_id=? ORDER BY created DESC, rowid DESC LIMIT 100)",
+		uid, v.ID, uid, v.ID,
+	)
+	return e
+}
 func (a *app) history(w http.ResponseWriter, r *http.Request, u user) error {
-	rows, e := a.db.Query("SELECT id,created,record FROM history WHERE user_id=? AND note_id=? ORDER BY created DESC", u.ID, r.PathValue("id"))
+	rows, e := a.db.Query(
+		"SELECT id,created,record,COALESCE(NULLIF(source,''),'user'),version FROM history WHERE user_id=? AND note_id=? ORDER BY created DESC, rowid DESC",
+		u.ID, r.PathValue("id"),
+	)
 	if e != nil {
 		return e
 	}
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var id, created, raw string
-		rows.Scan(&id, &created, &raw)
+		var id, created, raw, source string
+		var version int64
+		if err := rows.Scan(&id, &created, &raw, &source, &version); err != nil {
+			return err
+		}
 		var v record
-		json.Unmarshal([]byte(raw), &v)
-		out = append(out, map[string]any{"id": id, "createdAt": created, "record": v})
+		_ = json.Unmarshal([]byte(raw), &v)
+		if version == 0 {
+			version = v.Version
+		}
+		out = append(out, map[string]any{
+			"id":        id,
+			"createdAt": created,
+			"source":    source,
+			"version":   version,
+			"record":    v,
+		})
 	}
 	output(w, 200, out)
 	return rows.Err()
@@ -1028,6 +1093,13 @@ func (a *app) search(w http.ResponseWriter, r *http.Request, u user) error {
 }
 
 func (a *app) purge(w http.ResponseWriter, r *http.Request, u user) error {
+	if err := a.purgeRecord(u.ID, r.PathValue("id")); err != nil {
+		return err
+	}
+	output(w, 200, map[string]bool{"ok": true})
+	return nil
+}
+func (a *app) purgeRecord(uid, id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	tx, e := a.db.Begin()
@@ -1035,7 +1107,7 @@ func (a *app) purge(w http.ResponseWriter, r *http.Request, u user) error {
 		return e
 	}
 	defer tx.Rollback()
-	v, e := getRecord(tx, u.ID, r.PathValue("id"))
+	v, e := getRecord(tx, uid, id)
 	if e != nil {
 		return apiError{404, "记录不存在"}
 	}
@@ -1047,16 +1119,16 @@ func (a *app) purge(w http.ResponseWriter, r *http.Request, u user) error {
 	if v.Kind == "folder" {
 		return bad("文件夹通过同步删除")
 	}
-	v, e = writeRecord(tx, u.ID, v)
+	v, e = writeRecord(tx, uid, v)
 	if e != nil {
 		return e
 	}
 	for _, q := range []string{"DELETE FROM history WHERE user_id=? AND note_id=?", "DELETE FROM shares WHERE user_id=? AND note_id=?"} {
-		if _, e = tx.Exec(q, u.ID, v.ID); e != nil {
+		if _, e = tx.Exec(q, uid, v.ID); e != nil {
 			return e
 		}
 	}
-	if e = retireNoteAttachments(tx, u.ID, v.ID); e != nil {
+	if e = retireNoteAttachments(tx, uid, v.ID); e != nil {
 		return e
 	}
 	// Retain operation IDs with sanitized tombstone responses. Deleting the
@@ -1065,17 +1137,16 @@ func (a *app) purge(w http.ResponseWriter, r *http.Request, u user) error {
 	if e != nil {
 		return e
 	}
-	if _, e = tx.Exec("UPDATE receipts SET response=json_set(response,'$.record',json(?)) WHERE user_id=? AND json_extract(response,'$.record.id')=?", string(rawTombstone), u.ID, v.ID); e != nil {
+	if _, e = tx.Exec("UPDATE receipts SET response=json_set(response,'$.record',json(?)) WHERE user_id=? AND json_extract(response,'$.record.id')=?", string(rawTombstone), uid, v.ID); e != nil {
 		return e
 	}
-	if _, e = tx.Exec("UPDATE receipts SET response=json_remove(response,'$.conflict') WHERE user_id=? AND json_extract(response,'$.conflict.id')=?", u.ID, v.ID); e != nil {
+	if _, e = tx.Exec("UPDATE receipts SET response=json_remove(response,'$.conflict') WHERE user_id=? AND json_extract(response,'$.conflict.id')=?", uid, v.ID); e != nil {
 		return e
 	}
 	if e = tx.Commit(); e != nil {
 		return e
 	}
-	a.gcBlobs(u.ID)
-	output(w, 200, map[string]bool{"ok": true})
+	a.gcBlobs(uid)
 	return nil
 }
 func (a *app) gcBlobs(uid string) {
@@ -1110,18 +1181,10 @@ func (a *app) cleanup() {
 	}
 	rows.Close()
 	for _, t := range targets {
-		r, _ := http.NewRequest("DELETE", "/", nil)
-		r.SetPathValue("id", t.id)
-		if e = a.purge(discardWriter{}, r, user{ID: t.u}); e != nil {
+		if e = a.purgeRecord(t.u, t.id); e != nil {
 			log.Printf("trash cleanup: %v", e)
 		}
 	}
 	// Prune old idempotency receipts (14 days) so SQLite does not grow unbounded.
 	_, _ = a.db.Exec("DELETE FROM receipts WHERE created!='' AND created<?", time.Now().UTC().Add(-14*24*time.Hour).Format(time.RFC3339Nano))
 }
-
-type discardWriter struct{}
-
-func (discardWriter) Header() http.Header         { return http.Header{} }
-func (discardWriter) Write(b []byte) (int, error) { return len(b), nil }
-func (discardWriter) WriteHeader(int)             {}

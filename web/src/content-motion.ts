@@ -7,6 +7,60 @@ function scrollContainers(root: HTMLElement) {
   return [root, ...root.querySelectorAll<HTMLElement>('[data-motion-scroll]')]
 }
 
+function cloneVisibleListLayer(node: HTMLElement): { layer: HTMLElement; scroll: number[] } | null {
+  const cardsRoot = node.querySelector<HTMLElement>('.cards')
+  if (!cardsRoot) return null
+  const liveCards = cardsRoot.querySelectorAll<HTMLElement>('.note-card')
+  if (liveCards.length <= 14) return null
+
+  const box = node.getBoundingClientRect()
+  const viewTop = box.top - 120
+  const viewBottom = box.bottom + 120
+  const layer = node.cloneNode(false) as HTMLElement
+  layer.removeAttribute('id')
+  layer.inert = true
+  layer.setAttribute('aria-hidden', 'true')
+
+  const clonedCardsRoot = cardsRoot.cloneNode(false) as HTMLElement
+  clonedCardsRoot.removeAttribute('id')
+
+  const groups = cardsRoot.querySelectorAll<HTMLElement>(':scope > .record-group')
+  let firstVisibleOffset: number | null = null
+  for (const group of groups) {
+    const groupRect = group.getBoundingClientRect()
+    if (groupRect.bottom < viewTop) continue
+    if (groupRect.top > viewBottom) break
+    const groupClone = group.cloneNode(false) as HTMLElement
+    const heading = group.querySelector<HTMLElement>(':scope > .date-group-label')
+    if (heading) {
+      const hRect = heading.getBoundingClientRect()
+      if (hRect.bottom >= viewTop && hRect.top <= viewBottom) {
+        if (firstVisibleOffset === null) firstVisibleOffset = hRect.top - box.top
+        groupClone.append(inertClone(heading))
+      }
+    }
+    const groupCards = group.querySelector<HTMLElement>(':scope > .group-cards')
+    if (groupCards) {
+      const gcClone = groupCards.cloneNode(false) as HTMLElement
+      for (const card of groupCards.querySelectorAll<HTMLElement>(':scope > .note-card')) {
+        const cRect = card.getBoundingClientRect()
+        if (cRect.bottom < viewTop) continue
+        if (cRect.top > viewBottom) break
+        if (firstVisibleOffset === null) firstVisibleOffset = cRect.top - box.top
+        gcClone.append(inertClone(card))
+      }
+      if (gcClone.childElementCount > 0) groupClone.append(gcClone)
+    }
+    if (groupClone.childElementCount > 0) clonedCardsRoot.append(groupClone)
+  }
+
+  if (firstVisibleOffset !== null && firstVisibleOffset > 0 && node.scrollTop > 0) {
+    clonedCardsRoot.style.paddingTop = Math.round(firstVisibleOffset) + 'px'
+  }
+  layer.append(clonedCardsRoot)
+  return { layer, scroll: [0] }
+}
+
 // Capture the displayed content at the point a navigation commits. The old layer
 // stays inert, so editing and scrolling always belong to the live view.
 export function useContentMotion(ref: RefObject<HTMLElement | null>, view: string) {
@@ -22,23 +76,11 @@ export function useContentMotion(ref: RefObject<HTMLElement | null>, view: strin
   function capture(direction = 1) {
     const node = ref.current
     if (!node || !motionEnabled() || typeof node.animate !== 'function') return
-    // Record which cards lie strictly below the visible fold so the cloned outgoing layer skips painting them.
-    const liveCards = node.querySelectorAll<HTMLElement>('.note-card')
-    let dropFrom = -1
-    if (liveCards.length > 14) {
-      const viewBottom = node.getBoundingClientRect().bottom + 120
-      for (let i = 0; i < liveCards.length; i++) {
-        if (liveCards[i].getBoundingClientRect().top > viewBottom) {
-          dropFrom = i
-          break
-        }
-      }
-    }
-    const layer = inertClone(node)
-    if (dropFrom >= 0) {
-      const clonedCards = layer.querySelectorAll<HTMLElement>('.note-card')
-      for (let i = dropFrom; i < clonedCards.length; i++) clonedCards[i].remove()
-    }
+    const partial = cloneVisibleListLayer(node)
+    const layer = partial ? partial.layer : inertClone(node)
+    const scroll = partial
+      ? partial.scroll
+      : scrollContainers(node).map((container) => container.scrollTop)
     layer.classList.add('outgoing-content')
     Object.assign(layer.style, {
       width: node.offsetWidth + 'px',
@@ -46,7 +88,7 @@ export function useContentMotion(ref: RefObject<HTMLElement | null>, view: strin
       top: node.offsetTop + 'px',
       left: node.offsetLeft + 'px',
     })
-    scene.current = { layer, scroll: scrollContainers(node).map((container) => container.scrollTop), direction }
+    scene.current = { layer, scroll, direction }
   }
 
   useLayoutEffect(() => {
@@ -57,7 +99,7 @@ export function useContentMotion(ref: RefObject<HTMLElement | null>, view: strin
     const opacity = running.current ? Number(getComputedStyle(node).opacity) : 0
     stop()
     node.parentElement.append(old.layer)
-    scrollContainers(old.layer).forEach((container, i) => { container.scrollTop = old.scroll[i] })
+    scrollContainers(old.layer).forEach((container, i) => { container.scrollTop = old.scroll[i] ?? 0 })
     const enter = animateMotion(node, [
       { opacity: Math.min(opacity, 0.15), transform: `translate3d(${old.direction * 18}px,0,0) scale(0.988)` },
       { opacity: 1, transform: 'none' },

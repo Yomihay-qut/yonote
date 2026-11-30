@@ -105,6 +105,26 @@ describe('editor persistence without per-keystroke serialization', () => {
     expect(saved).toBe('完整内容')
     expect(writer.hasPending).toBe(false)
   })
+  it('blocks navigation if a newer edit made during the flush fails, and retries that draft', async () => {
+    vi.useFakeTimers()
+    let finishFirst!: () => void
+    const firstWrite = new Promise<void>((resolve) => { finishFirst = resolve })
+    const write = vi.fn<() => Promise<void>>()
+      .mockReturnValueOnce(firstWrite)
+      .mockRejectedValueOnce(Error('full disk'))
+      .mockResolvedValue(undefined)
+    const writer = new BufferedSave(write, () => {})
+    writers.push(writer)
+    writer.schedule()
+    const navigating = flushEdits()
+    writer.schedule()
+    finishFirst()
+    await expect(navigating).rejects.toThrow('full disk')
+    expect(writer.hasPending).toBe(true)
+    await flushEdits()
+    expect(write).toHaveBeenCalledTimes(3)
+    expect(writer.hasPending).toBe(false)
+  })
   it('flushes all open editors before a workspace switch', async () => {
     vi.useFakeTimers()
     const saveA = vi.fn(async () => {}),

@@ -1,6 +1,6 @@
 import { MarkdownManager } from '@tiptap/markdown'
 import { expect, it } from 'vitest'
-import { editorExtensions } from './editor'
+import { editorExtensions } from './editor-extensions'
 
 it('exports legacy note formatting and preserves app attachment paths', () => {
   const markdown = new MarkdownManager({ extensions: editorExtensions })

@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func (c *testClient) agentRequest(key, method, path string, body any) *httptest.ResponseRecorder {
@@ -235,7 +237,7 @@ func TestMCPStreamableHTTP(t *testing.T) {
 	}
 	mustJSON(t, c.agentRequest(full.Key, "POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 200, &fullTools)
 	mustJSON(t, c.agentRequest(ro.Key, "POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/list"}), 200, &roTools)
-	if len(fullTools.Result.Tools) != 14 || len(roTools.Result.Tools) != 5 {
+	if len(fullTools.Result.Tools) != 16 || len(roTools.Result.Tools) != 7 {
 		t.Fatalf("unexpected tool counts: full=%d ro=%d", len(fullTools.Result.Tools), len(roTools.Result.Tools))
 	}
 
@@ -306,5 +308,324 @@ func TestSecurityHardening(t *testing.T) {
 	mw := c.request("GET", "/manifest.webmanifest", nil)
 	if mw.Code != 200 || !strings.Contains(mw.Header().Get("Content-Type"), "application/manifest+json") {
 		t.Fatalf("expected application/manifest+json for manifest.webmanifest, got %d %q", mw.Code, mw.Header().Get("Content-Type"))
+	}
+}
+
+func callMCPTool[T any](t *testing.T, c *testClient, key, name string, args map[string]any, out *T) {
+	t.Helper()
+	w := c.agentRequest(key, "POST", "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      99,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	})
+	if w.Code != 200 {
+		t.Fatalf("MCP %s HTTP %d: %s", name, w.Code, w.Body.String())
+	}
+	var rpc struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error *mcpError `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rpc); err != nil {
+		t.Fatalf("MCP %s decode rpc: %v", name, err)
+	}
+	if rpc.Error != nil || rpc.Result.IsError || len(rpc.Result.Content) == 0 {
+		t.Fatalf("MCP %s failed: rpcErr=%v res=%+v", name, rpc.Error, rpc.Result)
+	}
+	if out != nil {
+		if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), out); err != nil {
+			t.Fatalf("MCP %s decode payload: %v: %s", name, err, rpc.Result.Content[0].Text)
+		}
+	}
+}
+
+func TestNoteHistoryActorBoundaryAndDiff(t *testing.T) {
+	c := newTestClient(t)
+	c.push(record{ID: "folder-med", Kind: "folder", Value: map[string]any{"name": "病历", "module": "note"}}, 0)
+	c.push(record{ID: "folder-priv", Kind: "folder", Value: map[string]any{"name": "私密", "module": "note"}}, 0)
+
+	var createdKey struct{ Key string }
+	mustJSON(t, c.request("POST", "/api/keys", map[string]any{
+		"name":      "DeepSeek",
+		"scopes":    []string{"read", "write"},
+		"folderIds": []string{"folder-med"},
+	}), 201, &createdKey)
+
+	// 1. User creates initial note via sync.
+	initialMD := "第一行\n姓名：张三\n性别：男\n用药：无"
+	r1 := c.push(record{
+		ID:   "note-med-1",
+		Kind: "note",
+		Value: map[string]any{
+			"title":     "病历记录",
+			"folderId":  "folder-med",
+			"plainText": initialMD,
+			"content":   markdownToDoc(initialMD),
+		},
+	}, 0)
+
+	// 2. AI updates the note via MCP/agent.
+	aiMD := "第一行\n姓名：张三\n性别：男\n用药：丙戊酸钠 0.5g bid"
+	var aiUpdated agentNoteDetail
+	mustJSON(t, c.agentRequest(createdKey.Key, "PATCH", "/api/agent/notes/note-med-1", map[string]any{
+		"markdown": aiMD,
+	}), 200, &aiUpdated)
+	vAI := aiUpdated.Version
+
+	// 3. Within 5 minutes (same minute!), user modifies the note via /api/sync.
+	// Crucially, the user edit MUST NOT overwrite the AI snapshot in history!
+	userMD := "第一行\n姓名：张三\n性别：男\n用药：丙戊酸钠 0.5g bid\n备注：睡眠改善"
+	rUser := c.push(record{
+		ID:   "note-med-1",
+		Kind: "note",
+		Value: map[string]any{
+			"title":     "病历记录（已复查）",
+			"folderId":  "folder-med",
+			"plainText": userMD,
+			"content":   markdownToDoc(userMD),
+		},
+	}, vAI)
+	vUser := rUser.Record.Version
+
+	// 4. Verify REST /api/agent/notes/{id}/history preserves all 3 commits with correct actor sources.
+	var histRes agentNoteHistoryResult
+	mustJSON(t, c.agentRequest(createdKey.Key, "GET", "/api/agent/notes/note-med-1/history", nil), 200, &histRes)
+	if histRes.TotalCommits != 3 || len(histRes.Commits) != 3 {
+		t.Fatalf("expected 3 preserved commits across user/agent boundary, got total=%d len=%d", histRes.TotalCommits, len(histRes.Commits))
+	}
+	if histRes.Commits[0].Version != vUser || histRes.Commits[0].Source != "user" {
+		t.Fatalf("latest commit mismatch: %+v (want version=%d user)", histRes.Commits[0], vUser)
+	}
+	if !histRes.Commits[0].TitleChanged || histRes.Commits[0].AddedLines != 2 || histRes.Commits[0].RemovedLines != 0 {
+		t.Fatalf("unexpected latest commit diff stats: %+v", histRes.Commits[0])
+	}
+	if histRes.Commits[1].Version != vAI || histRes.Commits[1].Source != "agent:DeepSeek" {
+		t.Fatalf("AI commit was overwritten or mislabeled: %+v (want version=%d agent:DeepSeek)", histRes.Commits[1], vAI)
+	}
+	if histRes.Commits[2].Version != r1.Record.Version || histRes.Commits[2].Source != "user" {
+		t.Fatalf("initial commit mismatch: %+v", histRes.Commits[2])
+	}
+
+	// 5. Verify default diff_note (no from/to) automatically diffs previous (AI) -> current (user).
+	var defaultDiff agentNoteDiffResult
+	callMCPTool(t, c, createdKey.Key, "diff_note", map[string]any{"id": "note-med-1"}, &defaultDiff)
+	if defaultDiff.FromVersion != vAI || defaultDiff.ToVersion != vUser || defaultDiff.Identical {
+		t.Fatalf("default diff mismatch: %+v", defaultDiff)
+	}
+	if !defaultDiff.TitleChanged || defaultDiff.AddedLines != 2 || defaultDiff.RemovedLines != 0 || !strings.Contains(defaultDiff.Diff, "+备注：睡眠改善") {
+		t.Fatalf("unexpected default diff output: %+v", defaultDiff)
+	}
+
+	// 6. Verify explicit numeric version & historyId diff + identical diff + historical read_note.
+	var explicitDiff agentNoteDiffResult
+	mustJSON(t, c.agentRequest(createdKey.Key, "GET", fmt.Sprintf("/api/agent/notes/note-med-1/diff?from=%d&to=%d", r1.Record.Version, vAI), nil), 200, &explicitDiff)
+	if explicitDiff.AddedLines != 1 || explicitDiff.RemovedLines != 1 || !strings.Contains(explicitDiff.Diff, "-用药：无") || !strings.Contains(explicitDiff.Diff, "+用药：丙戊酸钠 0.5g bid") {
+		t.Fatalf("explicit version diff mismatch: %+v", explicitDiff)
+	}
+
+	var byHistoryID agentNoteDiffResult
+	callMCPTool(t, c, createdKey.Key, "diff_note", map[string]any{
+		"id":   "note-med-1",
+		"from": histRes.Commits[1].HistoryID,
+		"to":   histRes.Commits[0].HistoryID,
+	}, &byHistoryID)
+	if byHistoryID.Diff != defaultDiff.Diff {
+		t.Fatalf("historyId diff mismatch:\ngot:\n%s\nwant:\n%s", byHistoryID.Diff, defaultDiff.Diff)
+	}
+
+	var sameDiff agentNoteDiffResult
+	callMCPTool(t, c, createdKey.Key, "diff_note", map[string]any{
+		"id":   "note-med-1",
+		"from": vUser,
+		"to":   vUser,
+	}, &sameDiff)
+	if !sameDiff.Identical || sameDiff.Diff != "" {
+		t.Fatalf("expected identical diff, got %+v", sameDiff)
+	}
+
+	var oldSnap agentNoteDetail
+	callMCPTool(t, c, createdKey.Key, "read_note", map[string]any{
+		"id":      "note-med-1",
+		"version": vAI,
+	}, &oldSnap)
+	if oldSnap.Version != vAI || oldSnap.Markdown != aiUpdated.Markdown || oldSnap.Title != "病历记录" {
+		t.Fatalf("historical read_note mismatch: %+v", oldSnap)
+	}
+
+	// 7. Folder isolation, soft delete, and cross-user isolation checks.
+	c.push(record{
+		ID:   "note-priv-1",
+		Kind: "note",
+		Value: map[string]any{
+			"title":     "隐私笔记",
+			"folderId":  "folder-priv",
+			"plainText": "机密",
+			"content":   markdownToDoc("机密"),
+		},
+	}, 0)
+	if w := c.agentRequest(createdKey.Key, "GET", "/api/agent/notes/note-priv-1/history", nil); w.Code != 403 {
+		t.Fatalf("folder-restricted key accessed private history: %d", w.Code)
+	}
+	if w := c.agentRequest(createdKey.Key, "GET", "/api/agent/notes/note-priv-1/diff", nil); w.Code != 403 {
+		t.Fatalf("folder-restricted key accessed private diff: %d", w.Code)
+	}
+
+	// Soft deleted note returns 404.
+	mustJSON(t, c.agentRequest(createdKey.Key, "DELETE", "/api/agent/notes/note-med-1", nil), 200, nil)
+	if w := c.agentRequest(createdKey.Key, "GET", "/api/agent/notes/note-med-1/history", nil); w.Code != 404 {
+		t.Fatalf("trashed note history should return 404, got %d", w.Code)
+	}
+
+	// 8. Chunked diff_note pagination in MCP for large diffs.
+	var oldLines, newLines []string
+	for i := 0; i < 200; i++ {
+		oldLines = append(oldLines, fmt.Sprintf("第 %03d 行原始内容，用于验证分段 diff 返回不会截断。", i))
+		if i%2 == 0 {
+			newLines = append(newLines, fmt.Sprintf("第 %03d 行修改后内容，确保上下文与偏移严格一致。", i))
+		} else {
+			newLines = append(newLines, fmt.Sprintf("第 %03d 行原始内容，用于验证分段 diff 返回不会截断。", i))
+		}
+	}
+	c.push(record{
+		ID:   "note-big-1",
+		Kind: "note",
+		Value: map[string]any{
+			"title":     "大文档",
+			"folderId":  "folder-med",
+			"plainText": strings.Join(oldLines, "\n"),
+			"content":   markdownToDoc(strings.Join(oldLines, "\n")),
+		},
+	}, 0)
+	var bigUpdated agentNoteDetail
+	mustJSON(t, c.agentRequest(createdKey.Key, "PATCH", "/api/agent/notes/note-big-1", map[string]any{
+		"markdown": strings.Join(newLines, "\n"),
+	}), 200, &bigUpdated)
+
+	var fullDiffResp agentNoteDiffResult
+	mustJSON(t, c.agentRequest(createdKey.Key, "GET", "/api/agent/notes/note-big-1/diff", nil), 200, &fullDiffResp)
+	var rebuilt strings.Builder
+	offset := 0
+	chunks := 0
+	for {
+		var part struct {
+			Diff       string `json:"diff"`
+			HasMore    bool   `json:"hasMore"`
+			NextOffset int    `json:"nextOffset"`
+		}
+		callMCPTool(t, c, createdKey.Key, "diff_note", map[string]any{
+			"id":     "note-big-1",
+			"offset": offset,
+			"limit":  800,
+		}, &part)
+		rebuilt.WriteString(part.Diff)
+		chunks++
+		if !part.HasMore {
+			break
+		}
+		offset = part.NextOffset
+		if chunks > 40 {
+			t.Fatal("diff_note pagination loop")
+		}
+	}
+	if chunks < 3 || rebuilt.String() != fullDiffResp.Diff {
+		t.Fatalf("chunked diff_note mismatch: chunks=%d len=%d want=%d", chunks, len(rebuilt.String()), len(fullDiffResp.Diff))
+	}
+}
+
+func TestComputeUnifiedDiff(t *testing.T) {
+	if res := computeUnifiedDiff("a\nb\nc", "a\nb\nc", 3); !res.Identical || res.Unified != "" {
+		t.Fatalf("identical strings should produce empty diff, got %+v", res)
+	}
+
+	oldTxt := "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10"
+	newTxt := "L1\nL2_edit\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11"
+	res := computeUnifiedDiff(oldTxt, newTxt, 1)
+	if res.Identical || res.HunkCount != 2 || res.AddedLines != 2 || res.RemovedLines != 1 {
+		t.Fatalf("multi-hunk diff mismatch: %+v", res)
+	}
+	if !strings.Contains(res.Unified, "-L2\n+L2_edit") || !strings.Contains(res.Unified, "+L11") {
+		t.Fatalf("unexpected unified diff body:\n%s", res.Unified)
+	}
+
+	// Large 2000-line diff should complete quickly via anchor divide-and-conquer.
+	var aLines, bLines []string
+	for i := 0; i < 2000; i++ {
+		line := fmt.Sprintf("行号-%d-内容", i)
+		aLines = append(aLines, line)
+		if i == 1000 {
+			bLines = append(bLines, line+"-修改")
+		} else {
+			bLines = append(bLines, line)
+		}
+	}
+	start := time.Now()
+	bigRes := computeUnifiedDiff(strings.Join(aLines, "\n"), strings.Join(bLines, "\n"), 3)
+	if time.Since(start) > 500*time.Millisecond || bigRes.AddedLines != 1 || bigRes.RemovedLines != 1 {
+		t.Fatalf("large diff failed or too slow (%v): %+v", time.Since(start), bigRes)
+	}
+
+	// Shifted alternating template should yield 1 deletion and 1 insertion rather than 600/600.
+	shiftA := make([]string, 600)
+	shiftB := make([]string, 600)
+	for i := 0; i < 600; i++ {
+		if i%2 == 0 {
+			shiftA[i] = "A"
+			shiftB[i] = "B"
+		} else {
+			shiftA[i] = "B"
+			shiftB[i] = "A"
+		}
+	}
+	if shiftRes := computeUnifiedDiff(strings.Join(shiftA, "\n"), strings.Join(shiftB, "\n"), 1); shiftRes.AddedLines != 1 || shiftRes.RemovedLines != 1 {
+		t.Fatalf("shifted alternating template mismatch: %+v", shiftRes)
+	}
+
+	// Repeated template with 2 localized edits should match cleanly.
+	tmplA := make([]string, 2000)
+	for i := range tmplA {
+		tmplA[i] = fmt.Sprintf("tmpl-%d", i%4)
+	}
+	tmplB := append([]string(nil), tmplA...)
+	tmplB[100] += "-mod"
+	tmplB[1800] += "-mod"
+	if tmplRes := computeUnifiedDiff(strings.Join(tmplA, "\n"), strings.Join(tmplB, "\n"), 1); tmplRes.AddedLines != 2 || tmplRes.RemovedLines != 2 {
+		t.Fatalf("repeated template mismatch: %+v", tmplRes)
+	}
+
+	// Scattered edits every other line in 2000 lines should remain exact.
+	scatA := make([]string, 2000)
+	scatB := make([]string, 2000)
+	for i := 0; i < 2000; i++ {
+		scatA[i] = fmt.Sprintf("row-%d", i)
+		if i%2 == 0 {
+			scatB[i] = scatA[i] + "-changed"
+		} else {
+			scatB[i] = scatA[i]
+		}
+	}
+	if scatRes := computeUnifiedDiff(strings.Join(scatA, "\n"), strings.Join(scatB, "\n"), 0); scatRes.AddedLines != 1000 || scatRes.RemovedLines != 1000 {
+		t.Fatalf("scattered edits mismatch: %+v", scatRes)
+	}
+
+	// Bare \r normalization and 0-context insertion headers (head / middle / tail).
+	if crRes := computeUnifiedDiff("a\rb\rc", "a\r\nb\nc", 3); !crRes.Identical {
+		t.Fatalf("CR normalization failed: %+v", crRes)
+	}
+	if headIns := computeUnifiedDiff("a\nb", "x\na\nb", 0); !strings.Contains(headIns.Unified, "@@ -0,0 +1,1 @@\n+x") {
+		t.Fatalf("0-context head insertion header mismatch:\n%s", headIns.Unified)
+	}
+	if midIns := computeUnifiedDiff("a\nc", "a\nb\nc", 0); !strings.Contains(midIns.Unified, "@@ -1,0 +2,1 @@\n+b") {
+		t.Fatalf("0-context mid insertion header mismatch:\n%s", midIns.Unified)
+	}
+	if tailIns := computeUnifiedDiff("a\nb", "a\nb\nz", 0); !strings.Contains(tailIns.Unified, "@@ -2,0 +3,1 @@\n+z") {
+		t.Fatalf("0-context tail insertion header mismatch:\n%s", tailIns.Unified)
 	}
 }

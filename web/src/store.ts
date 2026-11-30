@@ -1,4 +1,4 @@
-import Dexie, { type Table } from 'dexie'
+import Dexie, { type Table, type Transaction } from 'dexie'
 import i18n from './i18n'
 import { summarize } from './list-model'
 import { v7 as uuid } from 'uuid'
@@ -24,9 +24,27 @@ export function textDoc(text: string): Doc {
       .map((t) => ({ type: 'paragraph', content: t ? [{ type: 'text', text: t }] : [] })),
   }
 }
+function searchProjection({ id, kind, value }: LocalRecord) {
+  return { id, kind, text: [value.title, value.plainText, value.note].join(' ') }
+}
+
+async function backfillProjection<T>(tx: Transaction, table: string, project: (record: LocalRecord) => T) {
+  const records = tx.table<LocalRecord, string>('records')
+  const projection = tx.table<T, string>(table)
+  let cursor: string | undefined
+  for (;;) {
+    const next = cursor === undefined ? records.orderBy('id') : records.where('id').above(cursor)
+    const page: LocalRecord[] = await next.limit(32).toArray()
+    if (!page.length) return
+    await projection.bulkPut(page.map(project))
+    cursor = page[page.length - 1].id
+  }
+}
+
 export class NoteDB extends Dexie {
   records!: Table<LocalRecord, string>
   summaries!: Table<RecordSummary, string>
+  search!: Table<ReturnType<typeof searchProjection>, string>
   outbox!: Table<Outbox, string>
   attachments!: Table<Attachment, string>
   meta!: Table<{ key: string; value: any }, string>
@@ -40,10 +58,10 @@ export class NoteDB extends Dexie {
     })
     this.version(2)
       .stores({ summaries: 'id,kind,updatedAt' })
-      .upgrade(async (tx) => {
-        const records = await tx.table('records').toArray()
-        await tx.table('summaries').bulkPut(records.map(summarize))
-      })
+      .upgrade((tx) => backfillProjection(tx, 'summaries', summarize))
+    this.version(3)
+      .stores({ search: 'id,kind' })
+      .upgrade((tx) => backfillProjection(tx, 'search', searchProjection))
   }
 }
 export function normalizeBase(s: string) {
@@ -70,14 +88,53 @@ export function dbName(session: Session | null) {
     ? 'yonote:' + encodeURIComponent(session.base || location.origin) + ':' + session.user.id
     : 'yonote:local'
 }
-export function canonicalJSON(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return '[' + value.map(canonicalJSON).join(',') + ']'
+function appendCanonicalJSON(value: unknown, out: string[]): void {
+  if (value === null || typeof value !== 'object') {
+    out.push(JSON.stringify(value))
+    return
+  }
+  if (Array.isArray(value)) {
+    out.push('[')
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out.push(',')
+      appendCanonicalJSON(value[i], out)
+    }
+    out.push(']')
+    return
+  }
   const obj = value as Record<string, unknown>
   const keys = Object.keys(obj)
     .filter((k) => obj[k] !== undefined)
     .sort()
-  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJSON(obj[k])).join(',') + '}'
+  out.push('{')
+  let first = true
+  for (const k of keys) {
+    if (!first) out.push(',')
+    first = false
+    out.push(JSON.stringify(k), ':')
+    appendCanonicalJSON(obj[k], out)
+  }
+  out.push('}')
+}
+
+export function canonicalJSON(value: unknown): string {
+  const out: string[] = []
+  appendCanonicalJSON(value, out)
+  return out.join('')
+}
+
+export function countChars(text: string): number {
+  let count = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    // Skip low surrogate of a UTF-16 surrogate pair so astral characters count as 1, matching Array.from(text).length.
+    if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
+      const prev = text.charCodeAt(i - 1)
+      if (prev >= 0xd800 && prev <= 0xdbff) continue
+    }
+    count++
+  }
+  return count
 }
 
 // Pure synchronous SHA-256 (FIPS 180-4) so content hashing runs atomically inside Dexie transactions
@@ -147,6 +204,45 @@ export function plainRecord(r: LocalRecord): RecordData {
 async function putRecord(db: NoteDB, record: LocalRecord) {
   await db.records.put(record)
   await db.summaries.put(summarize(record))
+  await db.search.put(searchProjection(record))
+}
+
+export function searchRecordIds(db: NoteDB, kind: Module, query: string) {
+  return db.search.where('kind').equals(kind)
+    .filter((row) => row.text.toLocaleLowerCase().includes(query)).primaryKeys()
+}
+
+export async function purgeLocalRecord(db: NoteDB, id: string) {
+  await db.transaction('rw', [db.records, db.summaries, db.search, db.outbox, db.attachments], async () => {
+    const candidates = await db.attachments.where('noteId').equals(id).primaryKeys()
+    await db.records.delete(id)
+    await db.summaries.delete(id)
+    await db.search.delete(id)
+    await db.outbox.delete(id)
+    if (!candidates.length) return
+
+    const owned = new Set(candidates)
+    const owners = new Map<string, { noteId: string; priority: number }>()
+    await db.records.where('kind').equals('note').each((note) => {
+      if (note.value.purged || !note.value.content) return
+      // The uploader can use a clean live note immediately, or a dirty one after its receipt.
+      const priority = note.deletedAt ? 2 : note.dirty ? 1 : 0
+      function visit(node: Doc) {
+        const attachmentId = node.attrs?.attachmentId
+        if ((node.type === 'image' || node.type === 'attachment') && owned.has(attachmentId)
+          && priority < (owners.get(attachmentId)?.priority ?? Infinity)) {
+          owners.set(attachmentId, { noteId: note.id, priority })
+        }
+        node.content?.forEach(visit)
+      }
+      visit(note.value.content)
+    })
+    for (const attachmentId of candidates) {
+      const owner = owners.get(attachmentId)
+      if (owner) await db.attachments.update(attachmentId, { noteId: owner.noteId })
+      else await db.attachments.delete(attachmentId)
+    }
+  })
 }
 
 export async function save(
@@ -157,28 +253,30 @@ export async function save(
   deletedAt?: string | null,
   baseVersion?: number,
 ) {
-  await db.transaction('rw', db.records, db.summaries, db.outbox, async () => {
+  await db.transaction('rw', db.records, db.summaries, db.search, db.outbox, async () => {
     const old = await db.records.get(id)
     const pending = await db.outbox.get(id)
     const nextDeletedAt = deletedAt === undefined ? old?.deletedAt || null : deletedAt
     const nextValue: Value = { ...(old?.value || { createdAt: new Date().toISOString() }), ...patch }
-    const nextHash = recordContentHash(kind, nextDeletedAt, nextValue)
 
     // Content-hash short-circuit: if local state matches the last acknowledged server state,
     // skip creating/keeping any outbox mutation (zero wasted upload bandwidth).
-    if (old && old.syncedHash && nextHash === old.syncedHash) {
-      if (!old.dirty && !pending) return
-      const clean: LocalRecord = {
-        ...old,
-        updatedAt: old.updatedAt,
-        deletedAt: nextDeletedAt,
-        value: nextValue,
-        dirty: 0,
-        rev: old.rev + 1,
+    if (old && old.syncedHash) {
+      const nextHash = recordContentHash(kind, nextDeletedAt, nextValue)
+      if (nextHash === old.syncedHash) {
+        if (!old.dirty && !pending) return
+        const clean: LocalRecord = {
+          ...old,
+          updatedAt: old.updatedAt,
+          deletedAt: nextDeletedAt,
+          value: nextValue,
+          dirty: 0,
+          rev: old.rev + 1,
+        }
+        await putRecord(db, clean)
+        if (pending) await db.outbox.delete(id)
+        return
       }
-      await putRecord(db, clean)
-      if (pending) await db.outbox.delete(id)
-      return
     }
 
     const r: LocalRecord = {
@@ -229,7 +327,7 @@ export async function createRecord(db: NoteDB, module: Module, folderId = '') {
   return id
 }
 export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
-  await db.transaction('rw', db.records, db.summaries, db.outbox, async () => {
+  await db.transaction('rw', db.records, db.summaries, db.search, db.outbox, async () => {
     const current = await db.records.get(sent.id)
     const pending = await db.outbox.get(sent.id)
     const ackedVersion = result.record?.version ?? result.version ?? sent.record.version
@@ -296,7 +394,7 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
   })
 }
 export async function applyPull(db: NoteDB, records: RecordData[], cursor: number) {
-  await db.transaction('rw', db.records, db.summaries, db.meta, async () => {
+  await db.transaction('rw', db.records, db.summaries, db.search, db.meta, async () => {
     for (const r of records) {
       const old = await db.records.get(r.id)
       if (!old?.dirty && (!old || old.version < r.version))
@@ -320,7 +418,7 @@ export async function advanceCursor(db: NoteDB, cursor: number) {
 }
 export async function initialize(db: NoteDB, local: boolean) {
   if (await db.meta.get('initialized')) return
-  await db.transaction('rw', db.records, db.summaries, db.outbox, db.meta, async () => {
+  await db.transaction('rw', db.records, db.summaries, db.search, db.outbox, db.meta, async () => {
     if (local)
       for (const module of ['note', 'todo'] as Module[]) {
         const defaults = [
@@ -343,7 +441,7 @@ export async function initialize(db: NoteDB, local: boolean) {
 }
 export async function deleteFolder(db: NoteDB, id: string) {
   const rows = await db.records.toArray()
-  await db.transaction('rw', db.records, db.summaries, db.outbox, async () => {
+  await db.transaction('rw', db.records, db.summaries, db.search, db.outbox, async () => {
     for (const r of rows.filter((r) => r.value.folderId === id))
       await save(db, r.id, r.kind, { folderId: '' })
     await save(db, id, 'folder', {}, new Date().toISOString())

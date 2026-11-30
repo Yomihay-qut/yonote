@@ -46,7 +46,10 @@ export function RecordList({ records, grouped, view, transitionKey, onReorder, .
     () => groupRecords(ordered, grouped && !props.manual, undefined, currentLocale()),
     [ordered, grouped, props.manual, activeLocale],
   )
-  const layoutKey = JSON.stringify([grid, ...groups.map((group) => [group.label, ...group.records.map((record) => record.id)])])
+  const layoutKey = useMemo(
+    () => `${grid ? '1' : '0'}|${groups.map((group) => `${group.label}:${group.records.map((r) => r.id).join(',')}`).join('|')}`,
+    [grid, groups],
+  )
   useRecordLayout(root, layoutKey, held)
 
   useLayoutEffect(() => {

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 )
 
 type mcpRequest struct {
@@ -70,14 +71,46 @@ var yonoteMCPTools = []mcpToolDef{
 	},
 	{
 		Name:        "read_note",
-		Description: "按备忘 ID 读取 Markdown 正文与元信息。长笔记默认按 4500 字符分段返回以避免客户端截断；若返回 hasMore=true，请用返回的 nextOffset 作为 offset 继续读取后续分段。",
+		Description: "按备忘 ID 读取 Markdown 正文与元信息（可选指定 version 或 historyId 读取特定历史版本）。长笔记默认按 4500 字符分段返回以避免客户端截断；若返回 hasMore=true，请用返回的 nextOffset 作为 offset 继续读取后续分段。",
 		scope:       "read",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"id":     map[string]any{"type": "string", "description": "备忘 ID"},
-				"offset": map[string]any{"type": "integer", "description": "起始字符偏移（默认 0，长笔记续读时传入上一次返回的 nextOffset）"},
-				"limit":  map[string]any{"type": "integer", "description": "单次最多返回的字符数（默认 4500，范围 500–20000；约 10–14KB，防止客户端截断）"},
+				"id":        map[string]any{"type": "string", "description": "备忘 ID"},
+				"version":   map[string]any{"type": []string{"integer", "string"}, "description": "可选：指定历史版本号（不传则读取最新正文）"},
+				"historyId": map[string]any{"type": "string", "description": "可选：指定历史 commit ID（来自 list_note_history）"},
+				"offset":    map[string]any{"type": "integer", "description": "起始字符偏移（默认 0，长笔记续读时传入上一次返回的 nextOffset）"},
+				"limit":     map[string]any{"type": "integer", "description": "单次最多返回的字符数（默认 4500，范围 500–20000；约 10–14KB，防止客户端截断）"},
+			},
+			"required": []string{"id"},
+		},
+	},
+	{
+		Name:        "list_note_history",
+		Description: "列出指定备忘的历史版本（commit）记录，包含版本号、提交来源（user 或 agent）、时间、标题与增删行数统计，无需全量读取正文。",
+		scope:       "read",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":    map[string]any{"type": "string", "description": "备忘 ID"},
+				"limit": map[string]any{"type": "integer", "description": "返回条数，默认 20，最大 100"},
+			},
+			"required": []string{"id"},
+		},
+	},
+	{
+		Name:        "diff_note",
+		Description: "获取指定备忘两个版本之间的 Unified Diff（变更补丁）。不传 from/to 时默认对比「上一次提交 → 当前最新版本」，适合用户修改后 AI 快速查看改动而无需全量重读。支持 offset/limit 分段防止截断。",
+		scope:       "read",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":      map[string]any{"type": "string", "description": "备忘 ID"},
+				"from":    map[string]any{"type": []string{"integer", "string"}, "description": "可选：起始版本号、historyId 或 \"previous\"（默认上一版本）"},
+				"to":      map[string]any{"type": []string{"integer", "string"}, "description": "可选：目标版本号、historyId 或 \"current\"（默认当前最新版本）"},
+				"context": map[string]any{"type": "integer", "description": "可选：每个变更块前后保留的上下文行数（默认 3，范围 0–20）"},
+				"offset":  map[string]any{"type": "integer", "description": "可选：diff 文本起始字符偏移（默认 0）"},
+				"limit":   map[string]any{"type": "integer", "description": "可选：单次最多返回的 diff 字符数（默认 4500，范围 500–20000）"},
 			},
 			"required": []string{"id"},
 		},
@@ -249,7 +282,7 @@ func (a *app) handleMCP(w http.ResponseWriter, r *http.Request) {
 		fail(w, apiError{429, "请求过于频繁，请稍后再试"})
 		return
 	}
-	_, _ = a.db.Exec("UPDATE api_keys SET last_used_at=? WHERE id=?", now(), p.KeyID)
+	a.markAgentUsed(p)
 
 	var req mcpRequest
 	if err := decodeLimit(w, r, &req, 512<<10); err != nil {
@@ -347,9 +380,9 @@ func (a *app) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func sliceNoteForMCP(note agentNoteDetail, offset, limit int) map[string]any {
-	runes := []rune(note.Markdown)
-	total := len(runes)
+func sliceRunesWithLineBreak(text string, offset, limit int) (chunk string, total, returned int, hasMore bool, nextOffset int) {
+	runes := []rune(text)
+	total = len(runes)
 	if offset < 0 {
 		offset = 0
 	}
@@ -369,7 +402,7 @@ func sliceNoteForMCP(note agentNoteDetail, offset, limit int) map[string]any {
 	if end > total {
 		end = total
 	}
-	// Prefer breaking on a nearby newline so Markdown blocks stay clean across chunks.
+	// Prefer breaking on a nearby newline so Markdown/diff blocks stay clean across chunks.
 	if end < total {
 		searchStart := end - 200
 		if searchStart < offset+250 {
@@ -382,8 +415,15 @@ func sliceNoteForMCP(note agentNoteDetail, offset, limit int) map[string]any {
 			}
 		}
 	}
-	chunk := string(runes[offset:end])
-	hasMore := end < total
+	chunk = string(runes[offset:end])
+	hasMore = end < total
+	returned = end - offset
+	nextOffset = end
+	return chunk, total, returned, hasMore, nextOffset
+}
+
+func sliceNoteForMCP(note agentNoteDetail, offset, limit int) map[string]any {
+	chunk, total, returned, hasMore, nextOffset := sliceRunesWithLineBreak(note.Markdown, offset, limit)
 	out := map[string]any{
 		"id":            note.ID,
 		"title":         note.Title,
@@ -396,17 +436,61 @@ func sliceNoteForMCP(note agentNoteDetail, offset, limit int) map[string]any {
 		"version":       note.Version,
 		"totalChars":    total,
 		"offset":        offset,
-		"returnedChars": end - offset,
+		"returnedChars": returned,
 		"hasMore":       hasMore,
 	}
 	if hasMore {
-		out["nextOffset"] = end
+		out["nextOffset"] = nextOffset
+	}
+	return out
+}
+
+func sliceDiffForMCP(d agentNoteDiffResult, offset, limit int) map[string]any {
+	if offset < 0 {
+		offset = 0
+	}
+	chunk, total, returned, hasMore, nextOffset := sliceRunesWithLineBreak(d.Diff, offset, limit)
+	out := map[string]any{
+		"noteId":        d.NoteID,
+		"fromVersion":   d.FromVersion,
+		"toVersion":     d.ToVersion,
+		"fromHistoryId": d.FromHistoryID,
+		"toHistoryId":   d.ToHistoryID,
+		"fromSource":    d.FromSource,
+		"toSource":      d.ToSource,
+		"fromTime":      d.FromTime,
+		"toTime":        d.ToTime,
+		"titleChanged":  d.TitleChanged,
+		"oldTitle":      d.OldTitle,
+		"newTitle":      d.NewTitle,
+		"identical":     d.Identical,
+		"addedLines":    d.AddedLines,
+		"removedLines":  d.RemovedLines,
+		"hunkCount":     d.HunkCount,
+		"diff":          chunk,
+		"totalChars":    total,
+		"offset":        offset,
+		"returnedChars": returned,
+		"hasMore":       hasMore,
+	}
+	if hasMore {
+		out["nextOffset"] = nextOffset
 	}
 	return out
 }
 
 func (a *app) execMCPTool(p agentPrincipal, name string, args map[string]any) (any, error) {
 	str := func(k string) string { s, _ := args[k].(string); return s }
+	strOrInt := func(k string) string {
+		switch v := args[k].(type) {
+		case string:
+			return v
+		case float64:
+			return strconv.FormatInt(int64(v), 10)
+		default:
+			return ""
+		}
+	}
 	strPtr := func(k string) *string {
 		if v, ok := args[k].(string); ok {
 			return &v
@@ -459,11 +543,25 @@ func (a *app) execMCPTool(p agentPrincipal, name string, args map[string]any) (a
 		if e := require("read"); e != nil {
 			return nil, e
 		}
-		note, err := a.agentReadNote(p, str("id"))
+		note, err := a.agentReadNoteAt(p, str("id"), strOrInt("version"), str("historyId"))
 		if err != nil {
 			return nil, err
 		}
 		return sliceNoteForMCP(note, intVal("offset", 0), intVal("limit", 4500)), nil
+	case "list_note_history":
+		if e := require("read"); e != nil {
+			return nil, e
+		}
+		return a.agentListNoteHistory(p, str("id"), intVal("limit", 20))
+	case "diff_note":
+		if e := require("read"); e != nil {
+			return nil, e
+		}
+		d, err := a.agentDiffNote(p, str("id"), strOrInt("from"), strOrInt("to"), intVal("context", -1))
+		if err != nil {
+			return nil, err
+		}
+		return sliceDiffForMCP(d, intVal("offset", 0), intVal("limit", 4500)), nil
 	case "create_note":
 		if e := require("write"); e != nil {
 			return nil, e

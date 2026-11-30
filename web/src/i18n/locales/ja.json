@@ -22,7 +22,7 @@
     "opening": "開いています…",
     "openFailed": "ローカルストレージを開けませんでした：{{message}}",
     "saveFailed": "保存に失敗しました",
-    "saveFailedKeepPage": "保存に失敗しました。このページを開いたままにしてください：{{message}}",
+    "saveFailedKeepPage": "保存に失敗しました。このページを開いたまま、もう一度お試しください。{{message}}",
     "operationFailed": "操作に失敗しました。しばらくしてから再試行してください",
     "copyFailed": "コピーに失敗しました。手動で選択してコピーしてください",
     "manualCopyHint": "手動でコピーしてください"

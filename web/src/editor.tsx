@@ -1,48 +1,26 @@
 import { Capacitor } from '@capacitor/core'
 import { useEditor, EditorContent, useEditorState, type Editor } from '@tiptap/react'
-import StarterKit from '@tiptap/starter-kit'
-import { TextStyle, Color, FontSize } from '@tiptap/extension-text-style'
-import TextAlign from '@tiptap/extension-text-align'
-import Highlight from '@tiptap/extension-highlight'
-import TaskList from '@tiptap/extension-task-list'
-import TaskItem from '@tiptap/extension-task-item'
-import Placeholder from '@tiptap/extension-placeholder'
-import { Extension } from '@tiptap/core'
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { Plugin, PluginKey, NodeSelection } from '@tiptap/pm/state'
-import { Decoration, DecorationSet } from '@tiptap/pm/view'
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import i18n from './i18n'
 import { BufferedSave } from './buffered-save'
 import { FluidPopover } from './FluidPopover'
-import { ChoiceMenu, FolderPicker } from './ChoiceMenu'
+import { FolderPicker } from './ChoiceMenu'
 import { bindSelectionSafeInput, hideKeyboard, showKeyboard, useInputDock } from './input-motion'
 import { registerBackHandler } from './native'
 import { motionEnabled } from './motion'
 import {
-  AlignLeft,
-  AlignCenter,
-  AlignRight,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   ArrowDownToLine,
-  Bold,
   Check,
   CheckCheck,
   ChevronDown,
   ChevronUp,
   Clock3,
   FileDown,
-  Highlighter,
   ImagePlus,
-  IndentDecrease,
-  IndentIncrease,
-  Italic,
-  List,
-  ListOrdered,
-  ListTodo,
   MoreHorizontal,
   Paperclip,
   Pin,
@@ -51,53 +29,22 @@ import {
   Search,
   Share2,
   Star,
-  Strikethrough,
   Trash2,
   Type,
-  Underline as UnderlineIcon,
   Undo2,
   X,
 } from 'lucide-react'
-import { LocalImage, FileAttachment } from './attachments'
+import { editorExtensions, searchKey } from './editor-extensions'
+import { StylePanel, lineSpacings, PAPER_LABEL_KEYS, type ColorTray, type LineSpacingKey } from './StylePanel'
 import { addFile } from './media'
-import {
-  HIGHLIGHT_OPTIONS,
-  INK_OPTIONS,
-  PAPER_OPTIONS,
-  normalizeHighlightToken,
-  normalizeInkToken,
-  normalizePaperToken,
-  paperOptionFor,
-  type HighlightToken,
-  type InkToken,
-  type PaperToken,
-} from './palette'
-import { canonicalJSON, docText, emptyDoc, save, type NoteDB } from './store'
-import { IconButton, ColorDot, Modal, SearchField, type ModalHandle } from './ui'
+import { normalizePaperToken, paperOptionFor } from './palette'
+import { canonicalJSON, countChars, emptyDoc, type NoteDB } from './store'
+import { noteClipboard } from './paste'
+import { IconButton, Modal, SearchField, type ModalHandle } from './ui'
 import type { Doc, LocalRecord, Value } from './types'
 
-type SearchHit = { from: number; to: number }
-type NoteSearch = { query: string; index: number; hits: SearchHit[]; decorations: DecorationSet }
-const searchKey = new PluginKey<NoteSearch>('note-search')
-
-function matchingText(doc: ProseMirrorNode, query: string) {
-  const hits: SearchHit[] = []
-  if (!query) return hits
-  const pattern = new RegExp(query.replace(/[.*+?^{}()|[\]\\$]/g, '\\$&'), 'giu')
-  doc.descendants((block, pos) => {
-    if (!block.isTextblock) return
-    for (const match of block.textBetween(0, block.content.size, '', '\ufffc').matchAll(pattern)) {
-      const from = pos + 1 + match.index!
-      hits.push({ from, to: from + match[0].length })
-    }
-    return false
-  })
-  return hits
-}
-
-function revealMatch(editor: Editor) {
+function revealMatch(editor: Editor, scroll: HTMLElement | null) {
   const hit = editor.view.dom.querySelector('.search-hit-current')
-  const scroll = editor.view.dom.closest<HTMLElement>('.editor-scroll')
   if (!hit || !scroll) return
   const bounds = scroll.getBoundingClientRect()
   const rect = hit.getBoundingClientRect()
@@ -107,231 +54,6 @@ function revealMatch(editor: Editor) {
       behavior: motionEnabled() ? 'smooth' : 'instant',
     })
   }
-}
-
-const SearchExtension = Extension.create({
-  name: 'noteSearch',
-  addProseMirrorPlugins() {
-    return [
-      new Plugin({
-        key: searchKey,
-        state: {
-          init: (): NoteSearch => ({ query: '', index: 0, hits: [], decorations: DecorationSet.empty }),
-          apply(tr, old) {
-            const request = tr.getMeta(searchKey) as { query?: string; index?: number } | undefined
-            const query = request?.query ?? old.query
-            if (!tr.docChanged && !request) return old
-            const hits = tr.docChanged || query !== old.query ? matchingText(tr.doc, query) : old.hits
-            const index = Math.max(0, Math.min(request?.index ?? old.index, hits.length - 1))
-            const decorations = hits.length ? DecorationSet.create(tr.doc, hits.map(({ from, to }, hit) =>
-              Decoration.inline(from, to, { class: hit === index ? 'search-hit search-hit-current' : 'search-hit' }),
-            )) : DecorationSet.empty
-            return { query, index, hits, decorations }
-          },
-        },
-        props: {
-          decorations(state) {
-            return searchKey.getState(state)?.decorations
-          },
-        },
-      }),
-    ]
-  },
-})
-const SemanticTextStyle = TextStyle.extend({
-  parseHTML() {
-    return [
-      {
-        tag: 'span',
-        consuming: false,
-        getAttrs: (element) => {
-          const el = element as HTMLElement
-          const hasInk = !!normalizeInkToken(el.getAttribute('data-ink') || el.style.color)
-          const hasSize = !!el.style.fontSize
-          if (!hasInk && !hasSize) return false
-          return {}
-        },
-      },
-    ]
-  },
-})
-
-const SemanticColor = Color.extend({
-  addGlobalAttributes() {
-    return [
-      {
-        types: this.options.types,
-        attributes: {
-          color: {
-            default: null,
-            parseHTML: (element) => {
-              const token = normalizeInkToken(
-                element.getAttribute('data-ink') || element.style.color,
-              )
-              return token || null
-            },
-            renderHTML: (attributes) => {
-              const token = normalizeInkToken(attributes.color as string | null | undefined)
-              if (!token) return {}
-              return { 'data-ink': token }
-            },
-          },
-        },
-      },
-    ]
-  },
-})
-
-const SemanticHighlight = Highlight.extend({
-  addAttributes() {
-    return {
-      color: {
-        default: 'yellow',
-        parseHTML: (element) => {
-          const explicit =
-            element.getAttribute('data-hl') ||
-            element.getAttribute('data-color') ||
-            element.style.backgroundColor
-          if (!explicit) return 'yellow'
-          return normalizeHighlightToken(explicit) || 'yellow'
-        },
-        renderHTML: (attributes) => {
-          const token =
-            normalizeHighlightToken(attributes.color as string | null | undefined) || 'yellow'
-          return { 'data-hl': token }
-        },
-      },
-    }
-  },
-  parseHTML() {
-    return [
-      {
-        tag: 'mark',
-        getAttrs: (element) => {
-          const el = element as HTMLElement
-          const explicit =
-            el.getAttribute('data-hl') ||
-            el.getAttribute('data-color') ||
-            el.style.backgroundColor
-          if (explicit && !normalizeHighlightToken(explicit)) return false
-          return {}
-        },
-      },
-    ]
-  },
-})
-
-type InactiveSelection = { focused: boolean; decorations: DecorationSet }
-export const inactiveSelKey = new PluginKey<InactiveSelection>('inactive-selection')
-
-const InactiveSelectionExtension = Extension.create({
-  name: 'inactiveSelection',
-  addProseMirrorPlugins() {
-    return [
-      new Plugin({
-        key: inactiveSelKey,
-        state: {
-          init: (): InactiveSelection => ({ focused: true, decorations: DecorationSet.empty }),
-          apply(tr, prev) {
-            const meta = tr.getMeta(inactiveSelKey) as boolean | undefined
-            const focused = meta !== undefined ? meta : prev.focused
-            if (!focused && !tr.selection.empty && !(tr.selection instanceof NodeSelection)) {
-              return {
-                focused,
-                decorations: DecorationSet.create(tr.doc, [
-                  Decoration.inline(tr.selection.from, tr.selection.to, {
-                    class: 'editor-inactive-selection',
-                  }),
-                ]),
-              }
-            }
-            return { focused, decorations: DecorationSet.empty }
-          },
-        },
-        props: {
-          decorations(state) {
-            return inactiveSelKey.getState(state)?.decorations
-          },
-          handleDOMEvents: {
-            focus(view) {
-              if (!view.isDestroyed && !inactiveSelKey.getState(view.state)?.focused) {
-                view.dispatch(view.state.tr.setMeta(inactiveSelKey, true))
-              }
-              return false
-            },
-            blur(view) {
-              if (!view.isDestroyed && view.dom.isConnected && inactiveSelKey.getState(view.state)?.focused) {
-                view.dispatch(view.state.tr.setMeta(inactiveSelKey, false))
-              }
-              return false
-            },
-          },
-        },
-        view(editorView) {
-          queueMicrotask(() => {
-            if (!editorView.isDestroyed && editorView.dom.isConnected) {
-              const hasFocus = editorView.hasFocus()
-              if (inactiveSelKey.getState(editorView.state)?.focused !== hasFocus) {
-                editorView.dispatch(editorView.state.tr.setMeta(inactiveSelKey, hasFocus))
-              }
-            }
-          })
-          return {}
-        },
-      }),
-    ]
-  },
-})
-
-export const editorExtensions = [
-  StarterKit.configure({ heading: { levels: [1, 2, 3] }, link: { openOnClick: false } }),
-  SemanticTextStyle,
-  SemanticColor,
-  FontSize,
-  TextAlign.configure({ types: ['heading', 'paragraph'] }),
-  SemanticHighlight.configure({ multicolor: true }),
-  TaskList,
-  TaskItem.configure({ nested: true }),
-  LocalImage,
-  FileAttachment,
-  Placeholder.configure({ placeholder: () => i18n.t('editor.bodyPlaceholder') }),
-  SearchExtension,
-  InactiveSelectionExtension,
-]
-
-const lineSpacings = [
-  { key: 'compact', labelKey: 'editor.spacingCompact' as const, lh: '1.3', gap: '0.06em' },
-  { key: 'normal', labelKey: 'editor.spacingNormal' as const, lh: '1.48', gap: '0.16em' },
-  { key: 'relaxed', labelKey: 'editor.spacingRelaxed' as const, lh: '1.68', gap: '0.32em' },
-  { key: 'loose', labelKey: 'editor.spacingLoose' as const, lh: '1.9', gap: '0.52em' },
-] as const
-type LineSpacingKey = (typeof lineSpacings)[number]['key']
-
-const PAPER_LABEL_KEYS: Record<PaperToken, `palette.paper.${'default' | 'warm' | 'sage' | 'sky' | 'lavender'}`> = {
-  '': 'palette.paper.default',
-  warm: 'palette.paper.warm',
-  sage: 'palette.paper.sage',
-  sky: 'palette.paper.sky',
-  lavender: 'palette.paper.lavender',
-}
-const INK_LABEL_KEYS: Record<'' | InkToken, `palette.ink.${'default' | InkToken}`> = {
-  '': 'palette.ink.default',
-  amber: 'palette.ink.amber',
-  red: 'palette.ink.red',
-  blue: 'palette.ink.blue',
-  green: 'palette.ink.green',
-  purple: 'palette.ink.purple',
-  orange: 'palette.ink.orange',
-  gray: 'palette.ink.gray',
-}
-const HIGHLIGHT_LABEL_KEYS: Record<'' | HighlightToken, `palette.highlight.${'none' | HighlightToken}`> = {
-  '': 'palette.highlight.none',
-  yellow: 'palette.highlight.yellow',
-  blue: 'palette.highlight.blue',
-  green: 'palette.highlight.green',
-  pink: 'palette.highlight.pink',
-  purple: 'palette.highlight.purple',
-  orange: 'palette.highlight.orange',
 }
 
 export function NoteEditor({
@@ -360,7 +82,7 @@ export function NoteEditor({
   const { t, i18n: i18nInst } = useTranslation()
   const activeLocale = i18nInst.resolvedLanguage || i18nInst.language
   const [styleOpen, setStyle] = useState(false),
-    [colorTray, setColorTray] = useState<'ink' | 'highlight' | null>(null),
+    [colorTray, setColorTray] = useState<ColorTray>(null),
     [lineSpacing, setLineSpacing] = useState<LineSpacingKey>(() => {
       const saved = localStorage.getItem('yonote:lineSpacing')
       return lineSpacings.some((s) => s.key === saved) ? (saved as LineSpacingKey) : 'normal'
@@ -400,7 +122,8 @@ export function NoteEditor({
   const inputRef = useRef<HTMLInputElement>(null)
   const updateRef = useRef(onUpdate)
   updateRef.current = onUpdate
-  const contentRef = useRef(canonicalJSON(record.value.content || emptyDoc))
+  const contentRef = useRef<string | null>(null)
+  const lastContentObjRef = useRef(record.value.content)
   const lastUpdate = useRef(0)
   const surface = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -418,14 +141,15 @@ export function NoteEditor({
           if (!current || current.isDestroyed) return
           const content = current.getJSON() as Doc
           lastUpdate.current = Date.now()
-          contentRef.current = canonicalJSON(content)
+          lastContentObjRef.current = content
+          contentRef.current = null
           await updateRef.current({
             title: titleRef.current,
             content,
             plainText: current.getText({ blockSeparator: '\n' }),
           }, baseVersion.current)
         },
-        (error) => notify(error instanceof Error ? error.message : i18n.t('common.saveFailed')),
+        (error) => notify(i18n.t('common.saveFailedKeepPage', { message: error instanceof Error ? error.message : String(error) })),
       ),
     [record.id],
   )
@@ -442,9 +166,10 @@ export function NoteEditor({
     },
     [writer],
   )
+  const extensions = useMemo(() => [...editorExtensions, noteClipboard(() => scrollRef.current)], [])
   const editor = useEditor(
     {
-      extensions: editorExtensions,
+      extensions,
       content: record.value.content || emptyDoc,
       shouldRerenderOnTransaction: false,
       editorProps: {
@@ -507,47 +232,35 @@ export function NoteEditor({
   }, [record.id])
   const state = useEditorState({
     editor,
-    selector: (ctx) =>
-      ctx.editor
-        ? {
-            bold: ctx.editor.isActive('bold'),
-            italic: ctx.editor.isActive('italic'),
-            underline: ctx.editor.isActive('underline'),
-            strike: ctx.editor.isActive('strike'),
-            fontSize: ctx.editor.getAttributes('textStyle').fontSize as string | undefined,
-            color: normalizeInkToken(ctx.editor.getAttributes('textStyle').color as string | undefined),
-            highlight: ctx.editor.isActive('highlight')
-              ? normalizeHighlightToken(ctx.editor.getAttributes('highlight').color as string | undefined) || 'yellow'
-              : '',
-            bullet: ctx.editor.isActive('bulletList'),
-            ordered: ctx.editor.isActive('orderedList'),
-            task: ctx.editor.isActive('taskList'),
-            h1: ctx.editor.isActive('heading', { level: 1 }),
-            h2: ctx.editor.isActive('heading', { level: 2 }),
-            h3: ctx.editor.isActive('heading', { level: 3 }),
-            undo: ctx.editor.can().undo(),
-            redo: ctx.editor.can().redo(),
-            hitCount: searchKey.getState(ctx.editor.state)?.hits.length ?? 0,
-            hitIndex: searchKey.getState(ctx.editor.state)?.index ?? 0,
-          }
-        : null,
+    selector: (ctx) => {
+      const ed = ctx.editor
+      if (!ed) return null
+      const searchState = searchKey.getState(ed.state)
+      return {
+        task: ed.isActive('taskList'),
+        undo: ed.can().undo(),
+        redo: ed.can().redo(),
+        hitCount: searchState?.hits.length ?? 0,
+        hitIndex: searchState?.index ?? 0,
+      }
+    },
   })
-  const wordCount = useMemo(() => Array.from(record.value.plainText || '').length, [record.value.plainText])
-  const fontSizes = ['14px', '16px', '18px', '20px', '24px']
-  if (state?.fontSize && !fontSizes.includes(state.fontSize)) fontSizes.push(state.fontSize)
+  const wordCount = useMemo(() => countChars(record.value.plainText || ''), [record.value.plainText])
   // Keep baseVersion in sync with our own acknowledged sync receipts even while typing/composing,
   // preventing single-tab self-conflicts when an in-flight save returns a newer version.
   useEffect(() => {
     if (!editor || editor.isDestroyed) return
-    const next = canonicalJSON(record.value.content || emptyDoc)
-    if (next === contentRef.current && record.version > baseVersion.current) {
-      baseVersion.current = record.version
+    if (record.ownAckedVersion && record.ownAckedVersion > baseVersion.current) {
+      baseVersion.current = record.ownAckedVersion
     }
     if (record.dirty || composing.current || writer.hasPending) return
-    if (next !== contentRef.current && Date.now() - lastUpdate.current > 500) {
+    if (record.value.content !== lastContentObjRef.current && Date.now() - lastUpdate.current > 500) {
+      const next = canonicalJSON(record.value.content || emptyDoc)
+      const prev = contentRef.current ?? canonicalJSON(editor.getJSON())
       contentRef.current = next
+      lastContentObjRef.current = record.value.content
       if (record.version > baseVersion.current) baseVersion.current = record.version
-      if (next !== canonicalJSON(editor.getJSON())) {
+      if (next !== prev) {
         const scroller = scrollRef.current
         const savedScroll = scroller?.scrollTop ?? 0
         const { from, to } = editor.state.selection
@@ -600,7 +313,7 @@ export function NoteEditor({
     const query = findOpen ? find.trim() : ''
     if (query === searchKey.getState(editor.state)?.query) return
     editor.view.dispatch(editor.state.tr.setMeta(searchKey, { query, index: 0 }))
-    if (query) revealMatch(editor)
+    if (query) revealMatch(editor, scrollRef.current)
   }, [find, findOpen, editor])
   function stepMatch(direction: number) {
     if (!editor) return
@@ -608,7 +321,7 @@ export function NoteEditor({
     if (!search?.hits.length) return
     const count = search.hits.length
     editor.view.dispatch(editor.state.tr.setMeta(searchKey, { index: (search.index + count + direction) % count }))
-    revealMatch(editor)
+    revealMatch(editor, scrollRef.current)
   }
   async function insertFiles(files: File[]) {
     try {
@@ -635,10 +348,6 @@ export function NoteEditor({
       notify((e as Error).message)
     }
   }
-  const cmd = (fn: (e: Editor) => void) => {
-    if (editor) fn(editor)
-  }
-  const chain = (e: Editor) => styleOpen ? e.chain() : e.chain().focus()
   function closeStyle(resumeKeyboard = true) {
     if (!styleOpen) return
     setStyle(false)
@@ -659,11 +368,6 @@ export function NoteEditor({
       void hideKeyboard()
     }
   }
-  const block = (level: 0 | 1 | 2 | 3) =>
-    cmd((e) => {
-      if (level) chain(e).toggleHeading({ level }).run()
-      else chain(e).setParagraph().run()
-    })
   const paper = normalizePaperToken(record.value.bgColor)
   const paperMeta = paperOptionFor(paper)
   const finishEditing = () => void writer.flush().then(onBack).catch(() => {})
@@ -693,10 +397,10 @@ export function NoteEditor({
               {connected && !record.dirty ? t('editor.synced') : t('editor.savedLocal')}
             </span>
             <div className="editor-actions">
-              <IconButton label={t('editor.undo')} disabled={!state?.undo} onClick={() => cmd((editor) => editor.commands.undo())}>
+              <IconButton label={t('editor.undo')} disabled={!state?.undo} onClick={() => editor?.commands.undo()}>
                 <Undo2 size={19} />
               </IconButton>
-              <IconButton label={t('editor.redo')} disabled={!state?.redo} onClick={() => cmd((editor) => editor.commands.redo())}>
+              <IconButton label={t('editor.redo')} disabled={!state?.redo} onClick={() => editor?.commands.redo()}>
                 <Redo2 size={19} />
               </IconButton>
               <div className="menu-anchor">
@@ -920,11 +624,10 @@ export function NoteEditor({
           <IconButton
             label={t('editor.insertTask')}
             active={state?.task}
-            onClick={() =>
-              cmd((e) => {
-                chain(e).toggleTaskList().run()
-              })
-            }
+            onClick={() => {
+              const chain = editor?.chain()
+              if (chain) (styleOpen ? chain : chain.focus()).toggleTaskList().run()
+            }}
           >
             <CheckCheck size={23} />
           </IconButton>
@@ -967,289 +670,11 @@ export function NoteEditor({
           }}
         />
       </div>
-      {styleMounted && (
-        <div
-          className="style-panel menu-surface"
-          inert={!styleOpen}
-          onPointerDown={(e) => {
-            if ((e.target as HTMLElement).closest('button')) e.preventDefault()
-          }}
-        >
-          <div className="panel-title">
-            <strong>{t('editor.stylePanelTitle')}</strong>
-            <IconButton label={t('editor.closeStyle')} onClick={() => closeStyle()}>
-              <ChevronDown size={19} />
-            </IconButton>
-          </div>
-          <div className="block-styles">
-            {([
-              t('editor.heading1'),
-              t('editor.heading2'),
-              t('editor.heading3'),
-              t('editor.paragraph'),
-            ] as const).map((label, i) => (
-              <button
-                key={i}
-                className={
-                  [state?.h1, state?.h2, state?.h3, !state?.h1 && !state?.h2 && !state?.h3][i]
-                    ? 'active'
-                    : ''
-                }
-                onClick={() => block(([1, 2, 3, 0] as const)[i])}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="style-row">
-            <IconButton
-              label={t('editor.bold')}
-              active={state?.bold}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e).toggleBold().run()
-                })
-              }
-            >
-              <Bold />
-            </IconButton>
-            <IconButton
-              label={t('editor.italic')}
-              active={state?.italic}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e).toggleItalic().run()
-                })
-              }
-            >
-              <Italic />
-            </IconButton>
-            <IconButton
-              label={t('editor.underline')}
-              active={state?.underline}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e).toggleUnderline().run()
-                })
-              }
-            >
-              <UnderlineIcon />
-            </IconButton>
-            <IconButton
-              label={t('editor.strike')}
-              active={state?.strike}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e).toggleStrike().run()
-                })
-              }
-            >
-              <Strikethrough />
-            </IconButton>
-            <ChoiceMenu
-              label={t('editor.fontSize')}
-              value={state?.fontSize || ''}
-              choices={[{ value: '', label: t('common.default') }, ...fontSizes.map((size) => ({ value: size, label: size.replace(/px$/, '') }))]}
-              onChange={(size) =>
-                cmd((ed) => {
-                  if (size) chain(ed).setFontSize(size).run()
-                  else chain(ed).unsetFontSize().run()
-                })
-              }
-            />
-          </div>
-          <div className="style-row">
-            <IconButton
-              label={t('editor.textColor')}
-              className="color-toggle-btn"
-              active={colorTray === 'ink' || !!state?.color}
-              onClick={() => setColorTray((v) => (v === 'ink' ? null : 'ink'))}
-            >
-              <span className="color-btn-glyph">
-                <Type size={19} />
-                <i
-                  className="color-btn-bar"
-                  style={{ background: state?.color ? `var(--ink-${state.color})` : 'currentColor' }}
-                  aria-hidden="true"
-                />
-              </span>
-            </IconButton>
-            <IconButton
-              label={t('editor.highlightColor')}
-              className="color-toggle-btn"
-              active={colorTray === 'highlight' || !!state?.highlight}
-              onClick={() => setColorTray((v) => (v === 'highlight' ? null : 'highlight'))}
-            >
-              <span className="color-btn-glyph">
-                <Highlighter size={19} />
-                <i
-                  className="color-btn-bar"
-                  style={{
-                    background: state?.highlight
-                      ? `var(--hl-${state.highlight}-swatch)`
-                      : 'transparent',
-                    opacity: state?.highlight ? 1 : 0,
-                  }}
-                  aria-hidden="true"
-                />
-              </span>
-            </IconButton>
-            {([
-              [AlignLeft, 'left', t('editor.alignLeft')],
-              [AlignCenter, 'center', t('editor.alignCenter')],
-              [AlignRight, 'right', t('editor.alignRight')],
-            ] as const).map(([Icon, align, label]) => {
-              const I = Icon
-              return (
-                <IconButton
-                  key={align}
-                  label={label}
-                  onClick={() =>
-                    cmd((e) => {
-                      chain(e).setTextAlign(align).run()
-                    })
-                  }
-                >
-                  <I size={21} />
-                </IconButton>
-              )
-            })}
-          </div>
-          {colorTray && (
-            <div className="style-swatches" role="group" aria-label={colorTray === 'ink' ? t('editor.selectTextColor') : t('editor.selectHighlightColor')}>
-              <span>{colorTray === 'ink' ? t('editor.inkLabel') : t('editor.highlightLabel')}</span>
-              {colorTray === 'ink'
-                ? INK_OPTIONS.map((item) => (
-                    <ColorDot
-                      key={item.id || 'default'}
-                      color={item.cssVar}
-                      label={t(INK_LABEL_KEYS[item.id])}
-                      className={item.id ? 'swatch-ink' : 'swatch-default-ink'}
-                      selected={(state?.color || '') === item.id}
-                      onClick={() =>
-                        cmd((ed) => {
-                          if (item.id) chain(ed).setColor(item.id).run()
-                          else chain(ed).unsetColor().run()
-                        })
-                      }
-                    />
-                  ))
-                : HIGHLIGHT_OPTIONS.map((item) => (
-                    <ColorDot
-                      key={item.id || 'clear'}
-                      color={item.cssVar}
-                      label={t(HIGHLIGHT_LABEL_KEYS[item.id])}
-                      className={item.id ? 'swatch-hl' : 'is-clear'}
-                      selected={(state?.highlight || '') === item.id}
-                      onClick={() =>
-                        cmd((ed) => {
-                          if (item.id) chain(ed).setHighlight({ color: item.id }).run()
-                          else chain(ed).unsetHighlight().run()
-                        })
-                      }
-                    />
-                  ))}
-            </div>
-          )}
-          <div className="style-row">
-            <IconButton
-              label={t('editor.bulletList')}
-              active={state?.bullet}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e).toggleBulletList().run()
-                })
-              }
-            >
-              <List />
-            </IconButton>
-            <IconButton
-              label={t('editor.orderedList')}
-              active={state?.ordered}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e).toggleOrderedList().run()
-                })
-              }
-            >
-              <ListOrdered />
-            </IconButton>
-            <IconButton
-              label={t('editor.taskList')}
-              active={state?.task}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e).toggleTaskList().run()
-                })
-              }
-            >
-              <ListTodo />
-            </IconButton>
-            <IconButton
-              label={t('editor.indentDecrease')}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e)
-                    .liftListItem(e.isActive('taskItem') ? 'taskItem' : 'listItem')
-                    .run()
-                })
-              }
-            >
-              <IndentDecrease />
-            </IconButton>
-            <IconButton
-              label={t('editor.indentIncrease')}
-              onClick={() =>
-                cmd((e) => {
-                  chain(e)
-                    .sinkListItem(e.isActive('taskItem') ? 'taskItem' : 'listItem')
-                    .run()
-                })
-              }
-            >
-              <IndentIncrease />
-            </IconButton>
-          </div>
-          <div className="style-spacing" role="group" aria-label={t('editor.lineSpacingAria')}>
-            <span>{t('editor.lineSpacingLabel')}</span>
-            <div className="spacing-pills">
-              {lineSpacings.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className={lineSpacing === item.key ? 'active' : ''}
-                  onClick={() => {
-                    setLineSpacing(item.key)
-                    localStorage.setItem('yonote:lineSpacing', item.key)
-                  }}
-                >
-                  {t(item.labelKey)}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="style-backgrounds">
-            <span>{t('editor.paperLabel')}</span>
-            {PAPER_OPTIONS.map((item) => (
-              <ColorDot
-                key={item.id || 'default'}
-                color={item.swatchVar}
-                label={t(PAPER_LABEL_KEYS[item.id])}
-                className={item.id ? 'swatch-paper' : 'swatch-paper swatch-default-paper'}
-                selected={paper === item.id}
-                onClick={() => void onUpdate({ bgColor: item.id })}
-              />
-            ))}
-          </div>
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={original}
-              onChange={(e) => setOriginal(e.target.checked)}
-            />
-            {t('editor.keepOriginalImage')}
-          </label>
-        </div>
+      {styleMounted && editor && (
+        <StylePanel editor={editor} styleOpen={styleOpen} onClose={closeStyle} task={!!state?.task}
+          colorTray={colorTray} setColorTray={setColorTray} lineSpacing={lineSpacing} setLineSpacing={setLineSpacing}
+          paper={paper} onPaperChange={(bgColor) => void onUpdate({ bgColor }).catch(() => {})}
+          original={original} setOriginal={setOriginal} />
       )}
       {exportOpen && (
         <Modal ref={exportDialog} title={t('exportModal.title')} onClose={() => setExport(false)}>

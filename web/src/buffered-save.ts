@@ -51,5 +51,8 @@ export class BufferedSave {
   }
 }
 export async function flushEdits() {
-  await Promise.all([...writers].map((writer) => writer.flush()))
+  // Input can arrive while the previous snapshot is being written to IndexedDB.
+  do {
+    await Promise.all([...writers].map((writer) => writer.flush()))
+  } while ([...writers].some((writer) => writer.hasPending))
 }

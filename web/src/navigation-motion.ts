@@ -11,6 +11,7 @@ import {
   recordElement,
   roundPx,
   roundUnit,
+  sampleVelocity,
   type CardOrigin,
 } from './motion'
 import { useEvent } from './interaction'
@@ -85,8 +86,7 @@ export function useDrawerMotion(
         root.setPointerCapture(e.pointerId)
       }
       e.preventDefault()
-      const speed = (e.clientX - g.last) / Math.max(e.timeStamp - g.time, 1) * 1000 / width
-      g.speed = clamp(g.speed * 0.35 + speed * 0.65, -4, 4)
+      g.speed = sampleVelocity(g.speed, e.clientX - g.last, e.timeStamp - g.time, width, 4)
       g.last = e.clientX; g.time = e.timeStamp
       spring.current?.follow(clamp(g.start + dx / width), g.speed)
     }

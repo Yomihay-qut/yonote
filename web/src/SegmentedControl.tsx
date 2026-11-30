@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type CSSProperties, type PointerEvent, type ReactNode } from 'react'
-import { Spring, clamp, motionEnabled } from './motion'
+import { Spring, clamp, motionEnabled, sampleVelocity } from './motion'
 
 type Option<T extends string> = { value: T; label: string; icon?: ReactNode }
 type Drag = {
@@ -82,8 +82,7 @@ export function SegmentedControl<T extends string>({
       event.currentTarget.setPointerCapture(event.pointerId)
     }
     event.preventDefault()
-    const speed = (event.clientX - active.last) * 1000 / (Math.max(1, event.timeStamp - active.time) * active.width)
-    active.velocity = clamp(active.velocity * 0.35 + speed * 0.65, -6, 6)
+    active.velocity = sampleVelocity(active.velocity, event.clientX - active.last, event.timeStamp - active.time, active.width, 6)
     active.last = event.clientX
     active.time = event.timeStamp
     spring.current?.follow(clamp(active.start + dx / active.width, 0, options.length - 1), active.velocity)

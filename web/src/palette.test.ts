@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { getSchema } from '@tiptap/core'
 import { EditorState, TextSelection } from '@tiptap/pm/state'
-import { editorExtensions, inactiveSelKey } from './editor'
+import { editorExtensions, inactiveSelKey } from './editor-extensions'
 import {
   normalizeHighlightToken,
   normalizeInkToken,

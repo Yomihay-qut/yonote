@@ -3,6 +3,7 @@ module github.com/Yomihay-qut/yonote/server
 go 1.25.0
 
 require (
+	github.com/aymanbagabas/go-udiff v0.4.2
 	golang.org/x/crypto v0.45.0
 	modernc.org/sqlite v1.40.1
 )

@@ -22,7 +22,7 @@
     "opening": "正在打开…",
     "openFailed": "本地存储打开失败：{{message}}",
     "saveFailed": "保存失败",
-    "saveFailedKeepPage": "保存失败，请保留页面：{{message}}",
+    "saveFailedKeepPage": "保存失败，请保留当前页面并重试。{{message}}",
     "operationFailed": "操作失败，请稍后重试",
     "copyFailed": "复制失败，请手动选中复制",
     "manualCopyHint": "请手动复制内容"

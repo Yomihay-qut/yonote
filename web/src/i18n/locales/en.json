@@ -22,7 +22,7 @@
     "opening": "Opening…",
     "openFailed": "Failed to open local storage: {{message}}",
     "saveFailed": "Save failed",
-    "saveFailedKeepPage": "Save failed. Please keep this page open: {{message}}",
+    "saveFailedKeepPage": "Save failed. Keep this page open and retry. {{message}}",
     "operationFailed": "Operation failed. Please try again later",
     "copyFailed": "Copy failed. Please select and copy manually",
     "manualCopyHint": "Please copy manually"

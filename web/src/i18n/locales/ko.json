@@ -22,7 +22,7 @@
     "opening": "여는 중…",
     "openFailed": "로컬 저장소를 열 수 없습니다: {{message}}",
     "saveFailed": "저장 실패",
-    "saveFailedKeepPage": "저장에 실패했습니다. 페이지를 닫지 마세요: {{message}}",
+    "saveFailedKeepPage": "저장에 실패했습니다. 현재 페이지에서 다시 시도해 주세요. {{message}}",
     "operationFailed": "작업에 실패했습니다. 잠시 후 다시 시도해 주세요",
     "copyFailed": "복사에 실패했습니다. 직접 선택하여 복사해 주세요",
     "manualCopyHint": "직접 복사해 주세요"
