@@ -2,6 +2,24 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.1.0] - 2026-12-01
+
+聚焦 AI 协作版本追溯、大文本粘贴流畅度、数据安全加固以及全仓架构瘦身。
+
+### Added
+- **Agent / MCP 单篇笔记历史与 Unified Diff**：新增 `GET /api/agent/notes/{id}/history`、`GET /api/agent/notes/{id}/diff` 与 `GET /api/agent/notes/{id}?version=...&historyId=...`，同步扩展 MCP 工具 `list_note_history`、`diff_note`（支持分段防截断）与 `read_note` 历史快照读取；历史表记录 `source` 与 `version`，严格隔离 `user` / `agent` 角色边界避免 5 分钟窗口互相覆盖。
+- **大文本粘贴快速通道与智能清洗**：新增 `paste.ts` 粘贴管线，粘贴 57k+ 字符 / 1,200 段文本毫秒级完成且不产生多余空行，同时保留 HTML 合法行内换行、内部复制、代码块与链接粘贴体验。
+- **Dexie v3 轻量本地搜索索引**：新增独立搜索投影表，支持旧库自动迁移回填，本地搜索不再每次全量反序列化完整富文本 AST。
+
+### Fixed
+- **切笔记草稿保护**：修复切换笔记时吞掉保存失败异常导致旧编辑器提前卸载的问题，写入失败时停留在原笔记并保留草稿重试。
+- **本地永久删除共享附件改挂**：删除笔记时精确匹配节点引用，优先将共享附件改挂至存续可同步笔记，避免同步上传器跳过。
+
+### Changed
+- **成熟算法库替代手写 Diff**：后端切换至 `github.com/aymanbagabas/go-udiff` 适配层，前端切换至 `diff@9.0.0` 并加入大区间编辑距离/超时保护，消除重复行平移退化与极端倒序卡顿。
+- **全仓架构与样式整理**：服务端拆分 `agent_*.go`、抽出 `purgeRecord` 并将鉴权活跃时间改为按分钟条件更新；前端拆散巨型组件为独立懒加载模块（`HistoryPanel`、`SharePanel`、`settings/*`、`StylePanel`、`editor-extensions`、`TodoEditor`、`Sidebar`、`FolderModal`），三层全局 CSS 合并整理为 `styles/*` 五个清晰模块。
+- **渲染与动画优化**：历史面板按 860px 断点仅渲染当前端一套视图；Modal 高度过渡切换为纯合成层 `clip-path` 避免每帧 Layout 重排；优化长列表退场层克隆范围与视图切换入场动画。
+
 ## [v1.0.0] - 2026-11-24
 
 首个正式版里程碑，新增完整多语言国际化支持。
