@@ -30,7 +30,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var appVersion = "1.1.0"
+var appVersion = "1.1.1"
 
 type app struct {
 	db               *sql.DB
@@ -846,18 +846,30 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 			unchanged = true
 		} else {
 			if oe == nil && old.Version != m.Base && v.Kind != "folder" {
-				// Latest committed save wins; keep the displaced server content as a separate record, including edit/delete races.
-				if old.DeletedAt == nil || v.DeletedAt == nil {
+				mergedOK := false
+				if v.Kind == "note" && old.DeletedAt == nil && v.DeletedAt == nil {
+					if ancestor, found := findNoteHistorySnapshot(tx, u.ID, v.ID, m.Base); found {
+						if merged, ok := tryThreeWayMergeNote(ancestor, old, v); ok {
+							v = merged
+							mergedOK = true
+							serverAltered = true
+						}
+					}
+				}
+				// Latest committed save wins when auto-merge is not safe; keep displaced server content as a conflict copy.
+				if !mergedOK && (old.DeletedAt == nil || v.DeletedAt == nil) {
 					copy := old
 					copy.ID = randomID()
 					copy.DeletedAt = nil
 					copy.Value = cloneValue(old.Value)
 					copy.Value["title"] = stringValue(old.Value, "title") + "（冲突副本）"
-					copy, e = writeRecord(tx, u.ID, copy)
-					if e != nil {
-						return e
+					if !hasIdenticalActiveConflictCopy(tx, u.ID, copy) {
+						copy, e = writeRecord(tx, u.ID, copy)
+						if e != nil {
+							return e
+						}
+						conflict = &copy
 					}
-					conflict = &copy
 				}
 			}
 			if v.Kind == "folder" && v.DeletedAt != nil {

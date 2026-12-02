@@ -336,4 +336,42 @@ describe('late receipt safety across tabs', () => {
       value: { title: 'next local edit' },
     })
   })
+
+  it('defers sync without issuing concurrent network requests when another tab holds the Web Lock', async () => {
+    const { db, states } = setup()
+    await save(db, 'lock-note', 'note', { title: 'tab edit' })
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const nav = globalThis.navigator as Navigator & { locks?: unknown }
+    const prevLocks = nav.locks
+    let lockAvailable = false
+    Object.defineProperty(nav, 'locks', {
+      configurable: true,
+      value: {
+        request: async <T,>(_name: string, _opts: { ifAvailable?: boolean }, cb: (lock: unknown | null) => Promise<T>) =>
+          cb(lockAvailable ? { name: _name } : null),
+      },
+    })
+    const engine = new SyncEngine(db, session, (s) => states.push(s))
+    try {
+      await engine.run()
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(await db.outbox.count()).toBe(1)
+
+      lockAvailable = true
+      fetchMock.mockResolvedValueOnce(
+        json({
+          receipts: [{ opId: (await db.outbox.get('lock-note'))!.opId, id: 'lock-note', version: 2, updatedAt: '2026-12-02T00:00:00Z' }],
+          nextCursor: 2,
+          hasOtherChanges: false,
+        }),
+      )
+      await engine.run()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(await db.outbox.count()).toBe(0)
+    } finally {
+      engine.stop()
+      Object.defineProperty(nav, 'locks', { configurable: true, value: prevLocks })
+    }
+  })
 })

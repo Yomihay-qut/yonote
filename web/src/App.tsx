@@ -412,9 +412,9 @@ export default function App() {
           patch.plainText !== undefined ||
           patch.title !== undefined ||
           patch.note !== undefined)
-      // Keep local IndexedDB saves instant, but wait for 10s of typing idle before pushing full note payloads to cloud.
+      // Keep local IndexedDB saves instant, and push typing changes after 3s idle to shrink cross-device windows.
       // Explicit actions (back/done/switch/background/pin/delete) sync immediately.
-      engine.current?.schedule(isTextEdit ? 10000 : 650)
+      engine.current?.schedule(isTextEdit ? 3000 : 650)
     } catch (e) {
       notify(t('common.saveFailedKeepPage', { message: (e as Error).message }))
       throw e

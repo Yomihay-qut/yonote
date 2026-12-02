@@ -658,3 +658,121 @@ func TestFirstRunWebSetupAndEmbeddedUI(t *testing.T) {
 		"password": "correct-horse-battery",
 	}), 403, nil)
 }
+
+func richNote(id, title string, blocks []any) record {
+	doc := map[string]any{"type": "doc", "content": blocks}
+	return record{
+		ID:   id,
+		Kind: "note",
+		Value: map[string]any{
+			"title":     title,
+			"content":   doc,
+			"plainText": docPlainText(doc),
+		},
+	}
+}
+
+func paraBlock(text string, marks ...map[string]any) map[string]any {
+	txt := map[string]any{"type": "text", "text": text}
+	if len(marks) > 0 {
+		ms := make([]any, len(marks))
+		for i, m := range marks {
+			ms[i] = m
+		}
+		txt["marks"] = ms
+	}
+	return map[string]any{"type": "paragraph", "content": []any{txt}}
+}
+
+func TestThreeWayMergeNonOverlappingAndConflictDedup(t *testing.T) {
+	c := newTestClient(t)
+	base := c.push(richNote("merge-note-01", "病历记录", []any{
+		paraBlock("第一段基线"),
+		paraBlock("第二段保持不变"),
+		paraBlock("第三段基线"),
+	}), 0)
+
+	// Device A edits paragraph 1 with bold mark on top of base.
+	devA := richNote("merge-note-01", "病历记录", []any{
+		paraBlock("第一段电脑加粗修改", map[string]any{"type": "bold"}),
+		paraBlock("第二段保持不变"),
+		paraBlock("第三段基线"),
+	})
+	afterA := c.push(devA, base.Record.Version)
+
+	// Device B edits paragraph 3 and appends paragraph 4 based on the stale base version (compact mode).
+	devB := richNote("merge-note-01", "病历记录", []any{
+		paraBlock("第一段基线"),
+		paraBlock("第二段保持不变"),
+		paraBlock("第三段手机修改"),
+		paraBlock("第四段手机新增"),
+	})
+	var compactResp struct {
+		Receipts []compactReceipt `json:"receipts"`
+	}
+	mustJSON(t, c.request("POST", "/api/sync", map[string]any{
+		"compact": true,
+		"mutations": []mutation{{
+			OpID:   "op-merge-non-overlap",
+			Base:   base.Record.Version,
+			Record: devB,
+		}},
+	}), 200, &compactResp)
+
+	if len(compactResp.Receipts) != 1 {
+		t.Fatalf("expected 1 receipt, got %#v", compactResp.Receipts)
+	}
+	r := compactResp.Receipts[0]
+	if r.Conflict != nil {
+		t.Fatalf("non-overlapping edits should auto-merge without creating a conflict copy: %#v", r.Conflict)
+	}
+	if r.Record == nil {
+		t.Fatal("compact receipt must include full merged record when server auto-merges")
+	}
+	mergedPT := stringValue(r.Record.Value, "plainText")
+	for _, want := range []string{"第一段电脑加粗修改", "第二段保持不变", "第三段手机修改", "第四段手机新增"} {
+		if !strings.Contains(mergedPT, want) {
+			t.Fatalf("merged plainText missing %q:\n%s", want, mergedPT)
+		}
+	}
+	// Verify rich mark from Device A survived the merge intact.
+	rawMerged, _ := json.Marshal(r.Record.Value["content"])
+	if !strings.Contains(string(rawMerged), `"type":"bold"`) {
+		t.Fatalf("expected bold mark from server side to be preserved, got %s", string(rawMerged))
+	}
+	if r.Version <= afterA.Record.Version {
+		t.Fatalf("merged version %d should advance past %d", r.Version, afterA.Record.Version)
+	}
+
+	// Overlapping edit on the SAME paragraph (paragraph 2) must fall back to a conflict copy.
+	ovBase := r.Record
+	ovA := richNote("merge-note-01", "病历记录", []any{
+		paraBlock("第一段电脑加粗修改", map[string]any{"type": "bold"}),
+		paraBlock("第二段设备A改动"),
+		paraBlock("第三段手机修改"),
+		paraBlock("第四段手机新增"),
+	})
+	afterOvA := c.push(ovA, ovBase.Version)
+
+	ovB := richNote("merge-note-01", "病历记录", []any{
+		paraBlock("第一段电脑加粗修改", map[string]any{"type": "bold"}),
+		paraBlock("第二段设备B不同改动"),
+		paraBlock("第三段手机修改"),
+		paraBlock("第四段手机新增"),
+	})
+	resConflict := c.mutate(ovB, ovBase.Version, "op-overlap-conflict-1")
+	if resConflict.Conflict == nil {
+		t.Fatal("overlapping edit on same paragraph must create a conflict copy")
+	}
+	countAfterFirstConflict := len(c.records())
+
+	// Restoring server back to ovA and colliding again with an identical displaced copy should dedup conflict copies.
+	c.push(ovA, resConflict.Record.Version)
+	resConflict2 := c.mutate(ovB, afterOvA.Record.Version, "op-overlap-conflict-2")
+	if resConflict2.Conflict != nil {
+		t.Fatalf("identical active conflict copy should be deduplicated, got %#v", resConflict2.Conflict)
+	}
+	if len(c.records()) != countAfterFirstConflict {
+		t.Fatalf("expected record count to stay %d after dedup, got %d", countAfterFirstConflict, len(c.records()))
+	}
+}

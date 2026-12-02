@@ -2,6 +2,18 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.1.1] - 2026-12-02
+
+根治多标签页/跨端并发编辑导致的无故冲突副本刷屏问题，新增服务端块级三方合并。
+
+### Added
+- **服务端 ProseMirror 块级三方合并（`server/merge.go`）**：发生版本冲突时，服务端从历史表读取 `base` 共同祖先，复用 `go-udiff/lcs` 对顶层块与元数据执行三方合并；互不重叠的编辑自动无损合入并完整保留富文本格式（加粗、字色、高亮、图片附件等），通过 compact receipt 立即回传合并后全文，仅在真正改动同一段落/同一字段时才保守生成冲突副本。
+- **跨标签页同步互斥与广播（`web/src/sync.ts`）**：`SyncEngine` 接入浏览器原生 `navigator.locks` 防止同设备多标签页并发抢占 `outbox`，并通过 `BroadcastChannel` 同步最近同步时间戳。
+
+### Fixed
+- **修复编辑器 `baseVersion` 滞后 Bug**：`NoteEditor` 与 `TodoEditor` 在本地无未保存改动时及时随远端新版本及 `ownAckedVersion` 推进 `baseVersion` 并同步服务端合并后的全文，避免因 500ms 冷却期跳过版本推进引发连锁自我冲突。
+- **冲突副本去重与防抖收紧**：服务端不再重复生成内容完全相同的冲突副本；文本编辑自动上传防抖由 10 秒缩短至 3 秒，显著压缩跨端碰撞窗口。
+
 ## [v1.1.0] - 2026-12-01
 
 聚焦 AI 协作版本追溯、大文本粘贴流畅度、数据安全加固以及全仓架构瘦身。

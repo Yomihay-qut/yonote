@@ -250,16 +250,23 @@ export function NoteEditor({
   // preventing single-tab self-conflicts when an in-flight save returns a newer version.
   useEffect(() => {
     if (!editor || editor.isDestroyed) return
+    const prevBase = baseVersion.current
     if (record.ownAckedVersion && record.ownAckedVersion > baseVersion.current) {
       baseVersion.current = record.ownAckedVersion
     }
     if (record.dirty || composing.current || writer.hasPending) return
-    if (record.value.content !== lastContentObjRef.current && Date.now() - lastUpdate.current > 500) {
+    const versionAdvanced = record.version > prevBase
+    if (record.version > baseVersion.current) {
+      baseVersion.current = record.version
+    }
+    if (
+      record.value.content !== lastContentObjRef.current &&
+      (versionAdvanced || Date.now() - lastUpdate.current > 500)
+    ) {
       const next = canonicalJSON(record.value.content || emptyDoc)
       const prev = contentRef.current ?? canonicalJSON(editor.getJSON())
       contentRef.current = next
       lastContentObjRef.current = record.value.content
-      if (record.version > baseVersion.current) baseVersion.current = record.version
       if (next !== prev) {
         const scroller = scrollRef.current
         const savedScroll = scroller?.scrollTop ?? 0
@@ -281,7 +288,7 @@ export function NoteEditor({
       setTitle(record.value.title || '')
       titleRef.current = record.value.title || ''
     }
-  }, [record.rev, record.version, record.dirty, editor])
+  }, [record.rev, record.version, record.ownAckedVersion, record.dirty, editor])
   useEffect(() => {
     const scroller = scrollRef.current
     const paper = surface.current

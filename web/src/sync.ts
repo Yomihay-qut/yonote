@@ -11,6 +11,30 @@ type SyncPushResponse = {
 const MAX_BATCH_COUNT = 50
 const MAX_BATCH_BYTES = 2 * 1024 * 1024
 const FOCUS_COOLDOWN_MS = 15_000
+const LOCK_RETRY_MS = 1_500
+
+async function withCrossTabLock(name: string, fn: () => Promise<void>): Promise<'ran' | 'busy'> {
+  const locks = typeof navigator !== 'undefined'
+    ? (navigator as Navigator & {
+        locks?: {
+          request: <T>(
+            name: string,
+            options: { ifAvailable?: boolean },
+            cb: (lock: unknown | null) => Promise<T>,
+          ) => Promise<T>
+        }
+      }).locks
+    : undefined
+  if (!locks?.request) {
+    await fn()
+    return 'ran'
+  }
+  return locks.request(name, { ifAvailable: true }, async (lock) => {
+    if (!lock) return 'busy'
+    await fn()
+    return 'ran'
+  })
+}
 
 async function blobSha256(blob: Blob): Promise<string | null> {
   try {
@@ -70,6 +94,7 @@ export class SyncEngine {
   private stopped = false
   private retries = 0
   private lastSyncedAt = 0
+  private channel: BroadcastChannel | null = null
   constructor(
     public db: NoteDB,
     public session: Session | null,
@@ -79,6 +104,18 @@ export class SyncEngine {
     this.stopped = false
     window.addEventListener('online', this.online)
     window.addEventListener('focus', this.onFocus)
+    if (typeof BroadcastChannel !== 'undefined' && !this.channel) {
+      try {
+        this.channel = new BroadcastChannel('yonote-sync:' + this.db.name)
+        this.channel.onmessage = (ev) => {
+          if (ev.data?.type === 'synced' && typeof ev.data.at === 'number') {
+            this.lastSyncedAt = Math.max(this.lastSyncedAt, ev.data.at)
+          }
+        }
+      } catch {
+        this.channel = null
+      }
+    }
     this.schedule(100)
   }
   stop() {
@@ -86,6 +123,8 @@ export class SyncEngine {
     clearTimeout(this.timer)
     window.removeEventListener('online', this.online)
     window.removeEventListener('focus', this.onFocus)
+    this.channel?.close()
+    this.channel = null
   }
   private online = () => this.schedule(100)
   private onFocus = () => {
@@ -146,120 +185,16 @@ export class SyncEngine {
       return
     }
     this.running = true
-    this.report({ status: 'syncing', message: i18n.t('sync.syncing') })
+    let deferredByLock = false
     try {
-      let outgoingError: unknown
-      let pushedAny = false
-      let canSkipPull = false
-      try {
-        // Send active folders first, then other records in bounded batches so folders always exist before referencing notes.
-        for (let pass = 0; pass < 8; pass++) {
-          const batch = await this.db.outbox.toArray()
-          if (!batch.length) break
-          const activeFolders = batch.filter((a) => a.record.kind === 'folder' && !a.record.deletedAt)
-          const rest = batch.filter((a) => !(a.record.kind === 'folder' && !a.record.deletedAt))
-          const groups = [
-            ...(activeFolders.length ? chunkOutbox(activeFolders) : []),
-            ...(rest.length ? chunkOutbox(rest) : []),
-          ]
-          for (const chunk of groups) {
-            if (this.stopped) return
-            try {
-              const res = await this.sendChunk(chunk)
-              if (this.stopped) return
-              pushedAny = true
-              canSkipPull = res.hasOtherChanges === false && typeof res.nextCursor === 'number'
-            } catch (e) {
-              if (chunk.length > 1) {
-                // Isolate a single malformed mutation so valid edits in the same batch still commit.
-                for (const item of chunk) {
-                  if (this.stopped) return
-                  try {
-                    const res = await this.sendChunk([item])
-                    if (this.stopped) return
-                    pushedAny = true
-                    canSkipPull = res.hasOtherChanges === false && typeof res.nextCursor === 'number'
-                  } catch (itemErr) {
-                    outgoingError ??= itemErr
-                    canSkipPull = false
-                  }
-                }
-              } else {
-                outgoingError ??= e
-                canSkipPull = false
-              }
-            }
-          }
-          if (outgoingError) break
-        }
-      } catch (e) {
-        outgoingError = e
-        canSkipPull = false
-      }
-      const attachments = await this.db.attachments.where('uploaded').equals(0).toArray()
-      for (const a of attachments) {
+      const outcome = await withCrossTabLock('yonote-sync:' + this.db.name, async () => {
         if (this.stopped) return
-        if (!a.blob) continue
-        const record = await this.db.records.get(a.noteId)
-        if (!record || record.dirty || record.deletedAt) continue
-        try {
-          const hash = a.hash && /^[0-9a-f]{64}$/i.test(a.hash) ? a.hash.toLowerCase() : await blobSha256(a.blob)
-          if (hash) {
-            try {
-              const check = await api<{ exists?: boolean; hash?: string }>(
-                this.session,
-                '/api/attachments/check',
-                {
-                  method: 'POST',
-                  body: JSON.stringify({ id: a.id, noteId: a.noteId, hash, filename: a.name }),
-                },
-              )
-              if (this.stopped) return
-              if (check.exists === true) {
-                await this.db.attachments.update(a.id, { uploaded: 1, hash: check.hash || hash })
-                continue
-              }
-            } catch {
-              // Older server or transient check failure: fall through to standard multipart upload.
-            }
-          }
-          const form = new FormData()
-          form.set('file', a.blob, a.name)
-          form.set('id', a.id)
-          form.set('noteId', a.noteId)
-          const res = await api<{ hash: string }>(this.session, '/api/attachments', {
-            method: 'POST',
-            body: form,
-          })
-          if (this.stopped) return
-          await this.db.attachments.update(a.id, { uploaded: 1, hash: res.hash })
-        } catch (e) {
-          outgoingError ??= e
-        }
+        this.report({ status: 'syncing', message: i18n.t('sync.syncing') })
+        await this.syncOnce()
+      })
+      if (outcome === 'busy') {
+        deferredByLock = true
       }
-      if (!(pushedAny && !outgoingError && canSkipPull)) {
-        let more = true
-        while (more) {
-          if (this.stopped) return
-          const cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
-          const res = await api<{ records: RecordData[]; cursor: number; more: boolean }>(
-            this.session,
-            '/api/changes?cursor=' + cursor,
-          )
-          if (this.stopped) return
-          await applyPull(this.db, res.records, res.cursor)
-          more = res.more
-        }
-      }
-      if (outgoingError) throw outgoingError
-      this.retries = 0
-      const pending = await this.db.outbox.count()
-      if (!pending) this.lastSyncedAt = Date.now()
-      this.report(
-        pending
-          ? { status: 'syncing', message: i18n.t('sync.partialSynced') }
-          : { status: 'synced', message: i18n.t('sync.allSynced'), last: new Date().toISOString() },
-      )
     } catch (e) {
       this.retries++
       this.report({
@@ -268,8 +203,134 @@ export class SyncEngine {
       })
     } finally {
       this.running = false
-      if (!this.stopped)
-        this.schedule(this.retries ? Math.min(60000, 2000 * 2 ** this.retries) : 60000)
+      if (!this.stopped) {
+        const delay = deferredByLock
+          ? LOCK_RETRY_MS
+          : this.retries
+            ? Math.min(60000, 2000 * 2 ** this.retries)
+            : 60000
+        this.schedule(delay)
+      }
     }
+  }
+  private async syncOnce() {
+    if (!this.session) return
+    let outgoingError: unknown
+    let pushedAny = false
+    let canSkipPull = false
+    try {
+      // Send active folders first, then other records in bounded batches so folders always exist before referencing notes.
+      for (let pass = 0; pass < 8; pass++) {
+        const batch = await this.db.outbox.toArray()
+        if (!batch.length) break
+        const activeFolders = batch.filter((a) => a.record.kind === 'folder' && !a.record.deletedAt)
+        const rest = batch.filter((a) => !(a.record.kind === 'folder' && !a.record.deletedAt))
+        const groups = [
+          ...(activeFolders.length ? chunkOutbox(activeFolders) : []),
+          ...(rest.length ? chunkOutbox(rest) : []),
+        ]
+        for (const chunk of groups) {
+          if (this.stopped) return
+          try {
+            const res = await this.sendChunk(chunk)
+            if (this.stopped) return
+            pushedAny = true
+            canSkipPull = res.hasOtherChanges === false && typeof res.nextCursor === 'number'
+          } catch (e) {
+            if (chunk.length > 1) {
+              // Isolate a single malformed mutation so valid edits in the same batch still commit.
+              for (const item of chunk) {
+                if (this.stopped) return
+                try {
+                  const res = await this.sendChunk([item])
+                  if (this.stopped) return
+                  pushedAny = true
+                  canSkipPull = res.hasOtherChanges === false && typeof res.nextCursor === 'number'
+                } catch (itemErr) {
+                  outgoingError ??= itemErr
+                  canSkipPull = false
+                }
+              }
+            } else {
+              outgoingError ??= e
+              canSkipPull = false
+            }
+          }
+        }
+        if (outgoingError) break
+      }
+    } catch (e) {
+      outgoingError = e
+      canSkipPull = false
+    }
+    const attachments = await this.db.attachments.where('uploaded').equals(0).toArray()
+    for (const a of attachments) {
+      if (this.stopped) return
+      if (!a.blob) continue
+      const record = await this.db.records.get(a.noteId)
+      if (!record || record.dirty || record.deletedAt) continue
+      try {
+        const hash = a.hash && /^[0-9a-f]{64}$/i.test(a.hash) ? a.hash.toLowerCase() : await blobSha256(a.blob)
+        if (hash) {
+          try {
+            const check = await api<{ exists?: boolean; hash?: string }>(
+              this.session,
+              '/api/attachments/check',
+              {
+                method: 'POST',
+                body: JSON.stringify({ id: a.id, noteId: a.noteId, hash, filename: a.name }),
+              },
+            )
+            if (this.stopped) return
+            if (check.exists === true) {
+              await this.db.attachments.update(a.id, { uploaded: 1, hash: check.hash || hash })
+              continue
+            }
+          } catch {
+            // Older server or transient check failure: fall through to standard multipart upload.
+          }
+        }
+        const form = new FormData()
+        form.set('file', a.blob, a.name)
+        form.set('id', a.id)
+        form.set('noteId', a.noteId)
+        const res = await api<{ hash: string }>(this.session, '/api/attachments', {
+          method: 'POST',
+          body: form,
+        })
+        if (this.stopped) return
+        await this.db.attachments.update(a.id, { uploaded: 1, hash: res.hash })
+      } catch (e) {
+        outgoingError ??= e
+      }
+    }
+    if (!(pushedAny && !outgoingError && canSkipPull)) {
+      let more = true
+      while (more) {
+        if (this.stopped) return
+        const cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
+        const res = await api<{ records: RecordData[]; cursor: number; more: boolean }>(
+          this.session,
+          '/api/changes?cursor=' + cursor,
+        )
+        if (this.stopped) return
+        await applyPull(this.db, res.records, res.cursor)
+        more = res.more
+      }
+    }
+    if (outgoingError) throw outgoingError
+    this.retries = 0
+    const pending = await this.db.outbox.count()
+    if (!pending) {
+      this.lastSyncedAt = Date.now()
+      try {
+        this.channel?.postMessage({ type: 'synced', at: this.lastSyncedAt })
+      } catch {}
+    }
+    this.report(
+      pending
+        ? { status: 'syncing', message: i18n.t('sync.partialSynced') }
+        : { status: 'synced', message: i18n.t('sync.allSynced'), last: new Date().toISOString() },
+    )
   }
 }

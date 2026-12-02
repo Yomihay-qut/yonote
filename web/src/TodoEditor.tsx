@@ -68,6 +68,9 @@ export function TodoEditor({
     [writer],
   )
   useEffect(() => {
+    if (record.ownAckedVersion && record.ownAckedVersion > base.current) {
+      base.current = record.ownAckedVersion
+    }
     if (
       record.version > base.current &&
       (record.value.title || '') === latest.current.title &&
@@ -78,12 +81,14 @@ export function TodoEditor({
     if (!record.dirty && !writer.hasPending) {
       const value = { title: record.value.title || '', note: record.value.note || '' }
       latest.current = value
-      base.current = record.version
+      base.current = Math.max(base.current, record.version)
       setDraft(value)
     }
-  }, [record.version, record.dirty])
+  }, [record.version, record.ownAckedVersion, record.dirty])
   function change(patch: Partial<typeof draft>) {
-    if (!writer.hasPending) base.current = recordRef.current.version
+    if (!writer.hasPending) {
+      base.current = Math.max(base.current, recordRef.current.version, recordRef.current.ownAckedVersion || 0)
+    }
     latest.current = { ...latest.current, ...patch }
     setDraft(latest.current)
     writer.schedule()
