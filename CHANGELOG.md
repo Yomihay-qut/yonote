@@ -2,6 +2,18 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.1.2] - 2026-12-02
+
+全面升级 MCP 长笔记整理体验：新增块级精准局部编辑、末尾倒读与篇内检索定位，并将写回执改为轻量 Diff，彻底消除长笔记小改动反复拉全文、手抄重写的 Token 与时间浪费。
+
+### Added
+- **MCP 局部精准编辑工具 `edit_note` & REST `POST /api/agent/notes/{id}/edit`**：支持按序批量 `edits: [{oldText, newText}]` 唯一匹配替换（可选 `expectedVersion` 乐观锁保护，批量失败原子回滚）；底层仅重解析受影响的顶层 ProseMirror 块，完整保留未触及正文与图片/附件/字体颜色等富文本节点。
+- **`read_note` 末尾倒读与篇内定位**：新增 `tail` 参数（200–20000 字符倒序按行对齐读取文末，适合长日记/追加笔记）与 `query` 参数（篇内关键词定位，直接返回命中行号、字符偏移与上下文片段）。
+- **`search_notes` 命中上下文摘要与总字数**：命中正文关键词时 `excerpt` 自动截取关键词前后上下文，并附带 `charCount` 便于 AI 选择合适的读取与编辑策略。
+
+### Changed
+- **MCP 写接口轻量回执**：`create_note`、`edit_note`、`update_note`、`append_to_note`、`append_daily_diary` 在 MCP 层不再吐回上万字完整正文，改为返回元信息、总字数、增删行数及精简 Unified Diff（超长自动截断）；`update_note` 同时支持可选 `expectedVersion` 并引导局部改动优先使用 `edit_note`。
+
 ## [v1.1.1] - 2026-12-02
 
 根治多标签页/跨端并发编辑导致的无故冲突副本刷屏问题，新增服务端块级三方合并。

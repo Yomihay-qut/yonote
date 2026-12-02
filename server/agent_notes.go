@@ -1,14 +1,17 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type agentNoteSummary struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	Excerpt   string `json:"excerpt"`
+	CharCount int    `json:"charCount,omitempty"`
 	FolderID  string `json:"folderId"`
 	Folder    string `json:"folder"`
 	Pinned    bool   `json:"pinned"`
@@ -88,14 +91,13 @@ func (a *app) agentListNotes(p agentPrincipal, query, folderFilter string, limit
 				continue
 			}
 		}
-		excerpt := strings.TrimSpace(plain)
-		if rs := []rune(excerpt); len(rs) > 160 {
-			excerpt = string(rs[:160]) + "…"
-		}
+		charCount := utf8.RuneCountInString(plain)
+		excerpt := buildSearchExcerpt(plain, q)
 		out = append(out, agentNoteSummary{
 			ID:        v.ID,
 			Title:     title,
 			Excerpt:   excerpt,
+			CharCount: charCount,
 			FolderID:  fid,
 			Folder:    folderDisplayName(byID, fid),
 			Pinned:    boolValue(v.Value, "pinned"),
@@ -108,6 +110,44 @@ func (a *app) agentListNotes(p agentPrincipal, query, folderFilter string, limit
 		}
 	}
 	return out, rows.Err()
+}
+
+func buildSearchExcerpt(plain, queryLower string) string {
+	trimmed := strings.TrimSpace(plain)
+	rs := []rune(trimmed)
+	if len(rs) == 0 {
+		return ""
+	}
+	if queryLower != "" {
+		lower := strings.ToLower(trimmed)
+		if byteIdx := strings.Index(lower, queryLower); byteIdx >= 0 {
+			hitRune := utf8.RuneCountInString(lower[:byteIdx])
+			qRunes := utf8.RuneCountInString(queryLower)
+			if hitRune > len(rs) {
+				hitRune = len(rs)
+			}
+			start := hitRune - 70
+			if start < 0 {
+				start = 0
+			}
+			end := hitRune + qRunes + 90
+			if end > len(rs) {
+				end = len(rs)
+			}
+			snippet := string(rs[start:end])
+			if start > 0 {
+				snippet = "…" + snippet
+			}
+			if end < len(rs) {
+				snippet += "…"
+			}
+			return snippet
+		}
+	}
+	if len(rs) > 160 {
+		return string(rs[:160]) + "…"
+	}
+	return trimmed
 }
 
 func (a *app) agentReadNote(p agentPrincipal, id string) (agentNoteDetail, error) {
@@ -204,15 +244,27 @@ func (a *app) agentCreateNote(p agentPrincipal, title, md, folderID, folderName 
 }
 
 type notePatch struct {
-	Title    *string `json:"title"`
-	Markdown *string `json:"markdown"`
-	FolderID *string `json:"folderId"`
-	Folder   *string `json:"folder"`
-	Pinned   *bool   `json:"pinned"`
-	Starred  *bool   `json:"starred"`
+	Title           *string `json:"title"`
+	Markdown        *string `json:"markdown"`
+	FolderID        *string `json:"folderId"`
+	Folder          *string `json:"folder"`
+	Pinned          *bool   `json:"pinned"`
+	Starred         *bool   `json:"starred"`
+	ExpectedVersion *int64  `json:"expectedVersion"`
+}
+
+type agentNoteWriteOutcome struct {
+	Detail       agentNoteDetail
+	OldMarkdown  string
+	AppliedEdits int
 }
 
 func (a *app) agentUpdateNote(p agentPrincipal, id string, patch notePatch) (agentNoteDetail, error) {
+	out, err := a.agentUpdateNoteWithOutcome(p, id, patch)
+	return out.Detail, err
+}
+
+func (a *app) agentUpdateNoteWithOutcome(p agentPrincipal, id string, patch notePatch) (agentNoteWriteOutcome, error) {
 	var resolvedFolder *string
 	if patch.FolderID != nil || patch.Folder != nil {
 		fidIn, nameIn := "", ""
@@ -224,7 +276,7 @@ func (a *app) agentUpdateNote(p agentPrincipal, id string, patch notePatch) (age
 		}
 		fid, e := a.agentResolveFolder(p, "note", fidIn, nameIn)
 		if e != nil {
-			return agentNoteDetail{}, e
+			return agentNoteWriteOutcome{}, e
 		}
 		resolvedFolder = &fid
 	}
@@ -233,20 +285,24 @@ func (a *app) agentUpdateNote(p agentPrincipal, id string, patch notePatch) (age
 	defer a.mu.Unlock()
 	tx, e := a.db.Begin()
 	if e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	defer tx.Rollback()
 	v, e := getRecord(tx, p.User.ID, id)
 	if e != nil || v.Kind != "note" || v.DeletedAt != nil || boolValue(v.Value, "purged") {
-		return agentNoteDetail{}, apiError{404, "备忘不存在"}
+		return agentNoteWriteOutcome{}, apiError{404, "备忘不存在"}
 	}
 	if !p.folderAllowed(stringValue(v.Value, "folderId")) {
-		return agentNoteDetail{}, apiError{403, "当前密钥无权修改该文件夹中的备忘"}
+		return agentNoteWriteOutcome{}, apiError{403, "当前密钥无权修改该文件夹中的备忘"}
 	}
+	if patch.ExpectedVersion != nil && *patch.ExpectedVersion > 0 && v.Version != *patch.ExpectedVersion {
+		return agentNoteWriteOutcome{}, apiError{409, fmt.Sprintf("备忘版本已变更（当前版本 %d，期望版本 %d），请先用 read_note(tail/query) 或 diff_note 查看最新内容后再修改", v.Version, *patch.ExpectedVersion)}
+	}
+	oldMD := noteMarkdown(v)
 	if patch.Title != nil {
 		t := strings.TrimSpace(*patch.Title)
 		if len([]rune(t)) > 500 {
-			return agentNoteDetail{}, bad("标题最多 500 字")
+			return agentNoteWriteOutcome{}, bad("标题最多 500 字")
 		}
 		v.Value["title"] = t
 	}
@@ -265,37 +321,116 @@ func (a *app) agentUpdateNote(p agentPrincipal, id string, patch notePatch) (age
 		v.Value["starred"] = *patch.Starred
 	}
 	if e = validRecord(tx, p.User.ID, v); e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	v, e = writeRecord(tx, p.User.ID, v)
 	if e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	if e = a.recordNoteHistory(tx, p.User.ID, v, agentHistorySource(p)); e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	if e = tx.Commit(); e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	byID, _, _ := a.agentFolderMap(p.User.ID)
 	fid := stringValue(v.Value, "folderId")
-	return agentNoteDetail{
-		ID:        v.ID,
-		Title:     stringValue(v.Value, "title"),
-		Markdown:  docToMarkdown(v.Value["content"]),
-		FolderID:  fid,
-		Folder:    folderDisplayName(byID, fid),
-		Pinned:    boolValue(v.Value, "pinned"),
-		Starred:   boolValue(v.Value, "starred"),
-		UpdatedAt: v.UpdatedAt,
-		Version:   v.Version,
+	return agentNoteWriteOutcome{
+		Detail: agentNoteDetail{
+			ID:        v.ID,
+			Title:     stringValue(v.Value, "title"),
+			Markdown:  docToMarkdown(v.Value["content"]),
+			FolderID:  fid,
+			Folder:    folderDisplayName(byID, fid),
+			Pinned:    boolValue(v.Value, "pinned"),
+			Starred:   boolValue(v.Value, "starred"),
+			UpdatedAt: v.UpdatedAt,
+			Version:   v.Version,
+		},
+		OldMarkdown: oldMD,
+	}, nil
+}
+
+func (a *app) agentEditNote(p agentPrincipal, id string, edits []noteTextEdit, expectedVersion *int64) (agentNoteWriteOutcome, error) {
+	if len(edits) == 0 {
+		return agentNoteWriteOutcome{}, bad("edits 不能为空")
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	tx, e := a.db.Begin()
+	if e != nil {
+		return agentNoteWriteOutcome{}, e
+	}
+	defer tx.Rollback()
+	v, e := getRecord(tx, p.User.ID, id)
+	if e != nil || v.Kind != "note" || v.DeletedAt != nil || boolValue(v.Value, "purged") {
+		return agentNoteWriteOutcome{}, apiError{404, "备忘不存在"}
+	}
+	if !p.folderAllowed(stringValue(v.Value, "folderId")) {
+		return agentNoteWriteOutcome{}, apiError{403, "当前密钥无权修改该文件夹中的备忘"}
+	}
+	if expectedVersion != nil && *expectedVersion > 0 && v.Version != *expectedVersion {
+		return agentNoteWriteOutcome{}, apiError{409, fmt.Sprintf("备忘版本已变更（当前版本 %d，期望版本 %d），请先用 read_note(tail/query) 或 diff_note 查看最新内容后再修改", v.Version, *expectedVersion)}
+	}
+	oldMD := noteMarkdown(v)
+	updatedDoc, err := applyMarkdownEditsToDoc(v.Value["content"], edits)
+	if err != nil {
+		return agentNoteWriteOutcome{}, err
+	}
+	newMD := docToMarkdown(updatedDoc)
+	fid := stringValue(v.Value, "folderId")
+	if newMD == oldMD {
+		_ = tx.Rollback()
+		byID, _, _ := a.agentFolderMap(p.User.ID)
+		return agentNoteWriteOutcome{
+			Detail:       noteDetail(v.ID, fid, folderDisplayName(byID, fid), v),
+			OldMarkdown:  oldMD,
+			AppliedEdits: len(edits),
+		}, nil
+	}
+	v.Value["content"] = updatedDoc
+	v.Value["plainText"] = docPlainText(updatedDoc)
+	if e = validRecord(tx, p.User.ID, v); e != nil {
+		return agentNoteWriteOutcome{}, e
+	}
+	v, e = writeRecord(tx, p.User.ID, v)
+	if e != nil {
+		return agentNoteWriteOutcome{}, e
+	}
+	if e = a.recordNoteHistory(tx, p.User.ID, v, agentHistorySource(p)); e != nil {
+		return agentNoteWriteOutcome{}, e
+	}
+	if e = tx.Commit(); e != nil {
+		return agentNoteWriteOutcome{}, e
+	}
+	byID, _, _ := a.agentFolderMap(p.User.ID)
+	return agentNoteWriteOutcome{
+		Detail: agentNoteDetail{
+			ID:        v.ID,
+			Title:     stringValue(v.Value, "title"),
+			Markdown:  newMD,
+			FolderID:  fid,
+			Folder:    folderDisplayName(byID, fid),
+			Pinned:    boolValue(v.Value, "pinned"),
+			Starred:   boolValue(v.Value, "starred"),
+			UpdatedAt: v.UpdatedAt,
+			Version:   v.Version,
+		},
+		OldMarkdown:  oldMD,
+		AppliedEdits: len(edits),
 	}, nil
 }
 
 func (a *app) agentAppendNote(p agentPrincipal, id, md string, addTimestamp bool) (agentNoteDetail, error) {
+	out, err := a.agentAppendNoteWithOutcome(p, id, md, addTimestamp)
+	return out.Detail, err
+}
+
+func (a *app) agentAppendNoteWithOutcome(p agentPrincipal, id, md string, addTimestamp bool) (agentNoteWriteOutcome, error) {
 	md = strings.TrimSpace(md)
 	if md == "" {
-		return agentNoteDetail{}, bad("追加内容不能为空")
+		return agentNoteWriteOutcome{}, bad("追加内容不能为空")
 	}
 	if addTimestamp {
 		md = "**" + time.Now().In(shanghaiTZ).Format("15:04") + "**\n" + md
@@ -305,54 +440,63 @@ func (a *app) agentAppendNote(p agentPrincipal, id, md string, addTimestamp bool
 	defer a.mu.Unlock()
 	tx, e := a.db.Begin()
 	if e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	defer tx.Rollback()
 	v, e := getRecord(tx, p.User.ID, id)
 	if e != nil || v.Kind != "note" || v.DeletedAt != nil || boolValue(v.Value, "purged") {
-		return agentNoteDetail{}, apiError{404, "备忘不存在"}
+		return agentNoteWriteOutcome{}, apiError{404, "备忘不存在"}
 	}
 	if !p.folderAllowed(stringValue(v.Value, "folderId")) {
-		return agentNoteDetail{}, apiError{403, "当前密钥无权修改该文件夹中的备忘"}
+		return agentNoteWriteOutcome{}, apiError{403, "当前密钥无权修改该文件夹中的备忘"}
 	}
+	oldMD := noteMarkdown(v)
 	merged := appendMarkdownToDoc(v.Value["content"], md)
 	v.Value["content"] = merged
 	v.Value["plainText"] = docPlainText(merged)
 	v, e = writeRecord(tx, p.User.ID, v)
 	if e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	if e = a.recordNoteHistory(tx, p.User.ID, v, agentHistorySource(p)); e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	if e = tx.Commit(); e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	byID, _, _ := a.agentFolderMap(p.User.ID)
 	fid := stringValue(v.Value, "folderId")
-	return agentNoteDetail{
-		ID:        v.ID,
-		Title:     stringValue(v.Value, "title"),
-		Markdown:  docToMarkdown(v.Value["content"]),
-		FolderID:  fid,
-		Folder:    folderDisplayName(byID, fid),
-		Pinned:    boolValue(v.Value, "pinned"),
-		Starred:   boolValue(v.Value, "starred"),
-		UpdatedAt: v.UpdatedAt,
-		Version:   v.Version,
+	return agentNoteWriteOutcome{
+		Detail: agentNoteDetail{
+			ID:        v.ID,
+			Title:     stringValue(v.Value, "title"),
+			Markdown:  docToMarkdown(v.Value["content"]),
+			FolderID:  fid,
+			Folder:    folderDisplayName(byID, fid),
+			Pinned:    boolValue(v.Value, "pinned"),
+			Starred:   boolValue(v.Value, "starred"),
+			UpdatedAt: v.UpdatedAt,
+			Version:   v.Version,
+		},
+		OldMarkdown: oldMD,
 	}, nil
 }
 
 func (a *app) agentAppendDiary(p agentPrincipal, md, dateStr, folderName string, addTimestamp bool) (agentNoteDetail, error) {
+	out, err := a.agentAppendDiaryWithOutcome(p, md, dateStr, folderName, addTimestamp)
+	return out.Detail, err
+}
+
+func (a *app) agentAppendDiaryWithOutcome(p agentPrincipal, md, dateStr, folderName string, addTimestamp bool) (agentNoteWriteOutcome, error) {
 	md = strings.TrimSpace(md)
 	if md == "" {
-		return agentNoteDetail{}, bad("日记内容不能为空")
+		return agentNoteWriteOutcome{}, bad("日记内容不能为空")
 	}
 	if strings.TrimSpace(dateStr) == "" {
 		dateStr = time.Now().In(shanghaiTZ).Format("2006-01-02")
 	}
 	if len([]rune(dateStr)) > 40 {
-		return agentNoteDetail{}, bad("日期标题过长")
+		return agentNoteWriteOutcome{}, bad("日期标题过长")
 	}
 	// Resolve target folder: explicit folderName > existing "日记" folder (if allowed) > default/first allowed folder.
 	fid := ""
@@ -360,7 +504,7 @@ func (a *app) agentAppendDiary(p agentPrincipal, md, dateStr, folderName string,
 		var err error
 		fid, err = a.agentResolveFolder(p, "note", "", folderName)
 		if err != nil {
-			return agentNoteDetail{}, err
+			return agentNoteWriteOutcome{}, err
 		}
 	} else {
 		_, list, _ := a.agentFolderMap(p.User.ID)
@@ -376,7 +520,7 @@ func (a *app) agentAppendDiary(p agentPrincipal, md, dateStr, folderName string,
 			var err error
 			fid, err = a.agentResolveFolder(p, "note", "", "")
 			if err != nil {
-				return agentNoteDetail{}, err
+				return agentNoteWriteOutcome{}, err
 			}
 		}
 	}
@@ -388,7 +532,7 @@ func (a *app) agentAppendDiary(p agentPrincipal, md, dateStr, folderName string,
 		p.User.ID, dateStr,
 	)
 	if e != nil {
-		return agentNoteDetail{}, e
+		return agentNoteWriteOutcome{}, e
 	}
 	for rows.Next() {
 		v, err := scanRecord(rows)
@@ -409,13 +553,17 @@ func (a *app) agentAppendDiary(p agentPrincipal, md, dateStr, folderName string,
 	rows.Close()
 
 	if existingID != "" {
-		return a.agentAppendNote(p, existingID, md, addTimestamp)
+		return a.agentAppendNoteWithOutcome(p, existingID, md, addTimestamp)
 	}
 	body := md
 	if addTimestamp {
 		body = "**" + time.Now().In(shanghaiTZ).Format("15:04") + "**\n" + md
 	}
-	return a.agentCreateNote(p, dateStr, body, fid, "", false, false)
+	created, err := a.agentCreateNote(p, dateStr, body, fid, "", false, false)
+	if err != nil {
+		return agentNoteWriteOutcome{}, err
+	}
+	return agentNoteWriteOutcome{Detail: created, OldMarkdown: ""}, nil
 }
 
 var shanghaiTZ = time.FixedZone("CST", 8*3600)

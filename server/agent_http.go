@@ -94,6 +94,22 @@ func (a *app) httpAgentUpdateNote(w http.ResponseWriter, r *http.Request, p agen
 	return nil
 }
 
+func (a *app) httpAgentEditNote(w http.ResponseWriter, r *http.Request, p agentPrincipal) error {
+	var in struct {
+		Edits           []noteTextEdit `json:"edits"`
+		ExpectedVersion *int64         `json:"expectedVersion"`
+	}
+	if e := decodeLimit(w, r, &in, 512<<10); e != nil {
+		return e
+	}
+	out, e := a.agentEditNote(p, r.PathValue("id"), in.Edits, in.ExpectedVersion)
+	if e != nil {
+		return e
+	}
+	output(w, 200, out.Detail)
+	return nil
+}
+
 func (a *app) httpAgentAppendNote(w http.ResponseWriter, r *http.Request, p agentPrincipal) error {
 	var in struct {
 		Markdown  string `json:"markdown"`

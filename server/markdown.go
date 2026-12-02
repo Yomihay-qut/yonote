@@ -257,6 +257,124 @@ func appendMarkdownToDoc(existing any, md string) map[string]any {
 	return map[string]any{"type": "doc", "content": merged}
 }
 
+type noteTextEdit struct {
+	OldText string `json:"oldText"`
+	NewText string `json:"newText"`
+}
+
+type renderedDocBlock struct {
+	nodeIdx int
+	start   int
+	end     int
+}
+
+func normalizeLineEndings(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// applyMarkdownEditsToDoc applies ordered exact search-and-replace edits to a TipTap document.
+// Only top-level blocks overlapped by each matched span are reparsed from Markdown; untouched
+// blocks retain their original ProseMirror JSON (preserving images, attachments, and rich marks).
+func applyMarkdownEditsToDoc(existing any, edits []noteTextEdit) (map[string]any, error) {
+	if len(edits) == 0 {
+		return nil, bad("edits 不能为空")
+	}
+	if len(edits) > 50 {
+		return nil, bad("单次最多支持 50 处局部替换")
+	}
+	doc, ok := existing.(map[string]any)
+	if !ok || doc["type"] != "doc" {
+		doc = markdownToDoc(docToMarkdown(existing))
+	} else {
+		nodes := asSlice(doc["content"])
+		cloned := make([]any, len(nodes))
+		copy(cloned, nodes)
+		doc = map[string]any{"type": "doc", "content": cloned}
+	}
+	for i, ed := range edits {
+		next, err := applySingleMarkdownEditToDoc(doc, ed, i+1)
+		if err != nil {
+			return nil, err
+		}
+		doc = next
+	}
+	return doc, nil
+}
+
+func applySingleMarkdownEditToDoc(doc map[string]any, ed noteTextEdit, seq int) (map[string]any, error) {
+	oldText := normalizeLineEndings(ed.OldText)
+	newText := normalizeLineEndings(ed.NewText)
+	if oldText == "" {
+		return nil, bad(fmt.Sprintf("第 %d 处修改的 oldText 不能为空", seq))
+	}
+	nodes := asSlice(doc["content"])
+	parts := make([]string, 0, len(nodes))
+	blocks := make([]renderedDocBlock, 0, len(nodes))
+	pos := 0
+	for idx, child := range nodes {
+		s := strings.TrimRight(renderBlock(child, ""), "\n")
+		if s == "" {
+			continue
+		}
+		if len(parts) > 0 {
+			pos += 2 // "\n\n" separator matching docToMarkdown
+		}
+		blocks = append(blocks, renderedDocBlock{nodeIdx: idx, start: pos, end: pos + len(s)})
+		parts = append(parts, s)
+		pos += len(s)
+	}
+	fullMD := strings.Join(parts, "\n\n")
+	count := strings.Count(fullMD, oldText)
+	if count == 0 {
+		return nil, bad(fmt.Sprintf("第 %d 处修改未在正文中找到匹配的 oldText，请先用 read_note(tail/query) 核对原文", seq))
+	}
+	if count > 1 {
+		return nil, bad(fmt.Sprintf("第 %d 处修改的 oldText 在正文中匹配到 %d 处，请补充前后上下文使其唯一匹配", seq, count))
+	}
+	if oldText == newText {
+		return doc, nil
+	}
+	matchStart := strings.Index(fullMD, oldText)
+	matchEnd := matchStart + len(oldText)
+
+	firstR := -1
+	lastR := -1
+	for i, b := range blocks {
+		if firstR == -1 && b.end >= matchStart {
+			firstR = i
+		}
+		if b.start <= matchEnd {
+			lastR = i
+		}
+	}
+	if firstR < 0 || lastR < firstR {
+		return nil, bad(fmt.Sprintf("第 %d 处修改无法定位对应文档块", seq))
+	}
+
+	sliceStart := blocks[firstR].start
+	sliceEnd := blocks[lastR].end
+	regionMD := fullMD[sliceStart:sliceEnd]
+	updatedRegionMD := regionMD[:matchStart-sliceStart] + newText + regionMD[matchEnd-sliceStart:]
+
+	var replacementNodes []any
+	if strings.TrimSpace(updatedRegionMD) != "" {
+		parsed := markdownToDoc(updatedRegionMD)
+		replacementNodes = asSlice(parsed["content"])
+	}
+
+	firstNodeIdx := blocks[firstR].nodeIdx
+	lastNodeIdx := blocks[lastR].nodeIdx
+	merged := make([]any, 0, len(nodes)-(lastNodeIdx-firstNodeIdx+1)+len(replacementNodes))
+	merged = append(merged, nodes[:firstNodeIdx]...)
+	merged = append(merged, replacementNodes...)
+	merged = append(merged, nodes[lastNodeIdx+1:]...)
+	if len(merged) == 0 {
+		merged = []any{map[string]any{"type": "paragraph"}}
+	}
+	return map[string]any{"type": "doc", "content": merged}, nil
+}
+
 // docToMarkdown renders a TipTap JSON document into clean Markdown for AI agents.
 func docToMarkdown(v any) string {
 	node, ok := v.(map[string]any)

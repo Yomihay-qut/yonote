@@ -237,7 +237,7 @@ func TestMCPStreamableHTTP(t *testing.T) {
 	}
 	mustJSON(t, c.agentRequest(full.Key, "POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 200, &fullTools)
 	mustJSON(t, c.agentRequest(ro.Key, "POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/list"}), 200, &roTools)
-	if len(fullTools.Result.Tools) != 16 || len(roTools.Result.Tools) != 7 {
+	if len(fullTools.Result.Tools) != 17 || len(roTools.Result.Tools) != 7 {
 		t.Fatalf("unexpected tool counts: full=%d ro=%d", len(fullTools.Result.Tools), len(roTools.Result.Tools))
 	}
 
@@ -627,5 +627,208 @@ func TestComputeUnifiedDiff(t *testing.T) {
 	}
 	if tailIns := computeUnifiedDiff("a\nb", "a\nb\nz", 0); !strings.Contains(tailIns.Unified, "@@ -2,0 +3,1 @@\n+z") {
 		t.Fatalf("0-context tail insertion header mismatch:\n%s", tailIns.Unified)
+	}
+}
+
+func callMCPToolExpectError(t *testing.T, c *testClient, key, name string, args map[string]any) string {
+	t.Helper()
+	w := c.agentRequest(key, "POST", "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      100,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	})
+	if w.Code != 200 {
+		t.Fatalf("MCP %s HTTP %d: %s", name, w.Code, w.Body.String())
+	}
+	var rpc struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rpc); err != nil {
+		t.Fatalf("decode rpc: %v", err)
+	}
+	if !rpc.Result.IsError || len(rpc.Result.Content) == 0 {
+		t.Fatalf("expected MCP error for %s, got %+v", name, rpc.Result)
+	}
+	return rpc.Result.Content[0].Text
+}
+
+func TestMCPLocalEditTailQueryAndLightReceipts(t *testing.T) {
+	c := newTestClient(t)
+	var k struct{ Key string }
+	mustJSON(t, c.request("POST", "/api/keys", map[string]any{"name": "Agent", "scopes": []string{"read", "write"}}), 201, &k)
+
+	// Build a long rich-text note containing an untouched image node, a colored text block,
+	// a repeated word ("重复词"), a 12.1 formatted entry, and a 12.2 raw entry at the tail.
+	nodes := []any{}
+	for i := 1; i <= 40; i++ {
+		nodes = append(nodes, paragraphNode(fmt.Sprintf("第 %02d 段历史病历记录，包含用于测试长文档定位与局部替换的充实文本内容。重复词", i)))
+	}
+	nodes = append(nodes, map[string]any{
+		"type":  "image",
+		"attrs": map[string]any{"attachmentId": "img-keep-1", "alt": "检查报告"},
+	})
+	nodes = append(nodes, map[string]any{
+		"type": "paragraph",
+		"content": []any{
+			map[string]any{
+				"type":  "text",
+				"text":  "带高亮和颜色的重点医嘱",
+				"marks": []any{map[string]any{"type": "textStyle", "attrs": map[string]any{"color": "#d97706"}}},
+			},
+		},
+	})
+	tailDoc := markdownToDoc("- **12.1**｜嗜睡4分，脑子过电1分\n- 伏硫西汀停掉。\n\n12.2 嗜睡5 脑子过电0 坐立难安x分疲惫7分。\n\n用药照常\n\n非常疲惫，什么都不想干。")
+	nodes = append(nodes, asSlice(tailDoc["content"])...)
+	richDoc := map[string]any{"type": "doc", "content": nodes}
+
+	pushed := c.push(record{
+		ID:   "note-long-rich",
+		Kind: "note",
+		Value: map[string]any{
+			"title":     "病历记录版（精简）",
+			"folderId":  "",
+			"plainText": docPlainText(richDoc),
+			"content":   richDoc,
+		},
+	}, 0)
+	v0 := pushed.Record.Version
+
+	// 1. search_notes returns contextual snippet around "12.2" + charCount (not head of note).
+	var searchRes []agentNoteSummary
+	callMCPTool(t, c, k.Key, "search_notes", map[string]any{"query": "12.2"}, &searchRes)
+	if len(searchRes) != 1 || !strings.Contains(searchRes[0].Excerpt, "12.2 嗜睡5") || searchRes[0].CharCount < 1200 {
+		t.Fatalf("search_notes should return hit snippet and charCount, got %+v", searchRes)
+	}
+
+	// 2. read_note(tail=300) fetches only the end of the note cleanly.
+	var tailRes struct {
+		Markdown      string `json:"markdown"`
+		Offset        int    `json:"offset"`
+		TotalChars    int    `json:"totalChars"`
+		ReturnedChars int    `json:"returnedChars"`
+		HasBefore     bool   `json:"hasBefore"`
+		HasMore       bool   `json:"hasMore"`
+		Version       int64  `json:"version"`
+	}
+	callMCPTool(t, c, k.Key, "read_note", map[string]any{"id": "note-long-rich", "tail": 300}, &tailRes)
+	if !tailRes.HasBefore || tailRes.HasMore || tailRes.Offset <= 0 || tailRes.ReturnedChars > 350 {
+		t.Fatalf("tail read metadata unexpected: %+v", tailRes)
+	}
+	if !strings.Contains(tailRes.Markdown, "**12.1**") || !strings.Contains(tailRes.Markdown, "12.2 嗜睡5") {
+		t.Fatalf("tail read missing recent entries:\n%s", tailRes.Markdown)
+	}
+
+	// 3. read_note(query="12.2") locates exact snippet, line and offset without pulling full doc.
+	var queryRes struct {
+		TotalMatches int `json:"totalMatches"`
+		Matches      []struct {
+			Line    int    `json:"line"`
+			Offset  int    `json:"offset"`
+			Snippet string `json:"snippet"`
+		} `json:"matches"`
+	}
+	callMCPTool(t, c, k.Key, "read_note", map[string]any{"id": "note-long-rich", "query": "12.2"}, &queryRes)
+	if queryRes.TotalMatches != 1 || len(queryRes.Matches) != 1 || queryRes.Matches[0].Line < 40 || !strings.Contains(queryRes.Matches[0].Snippet, "12.2 嗜睡5") {
+		t.Fatalf("in-note query unexpected: %+v", queryRes)
+	}
+
+	// 4. edit_note formats only the 12.2 tail block, returns light receipt (no full markdown), and preserves image + color marks.
+	var editReceipt map[string]any
+	callMCPTool(t, c, k.Key, "edit_note", map[string]any{
+		"id":              "note-long-rich",
+		"expectedVersion": v0,
+		"edits": []map[string]any{
+			{
+				"oldText": "12.2 嗜睡5 脑子过电0 坐立难安x分疲惫7分。\n\n用药照常\n\n非常疲惫，什么都不想干。",
+				"newText": "- **12.2**｜嗜睡5分，脑子过电0分，坐立难安x分，疲惫7分\n- 用药照常。\n- 非常疲惫，什么都不想干。",
+			},
+		},
+	}, &editReceipt)
+	if _, leakedFullMD := editReceipt["markdown"]; leakedFullMD {
+		t.Fatalf("edit_note receipt must not return full markdown: %+v", editReceipt)
+	}
+	diffStr, _ := editReceipt["diff"].(string)
+	if !strings.Contains(diffStr, "+- **12.2**｜嗜睡5分") {
+		t.Fatalf("edit_note receipt missing concise diff: %+v", editReceipt)
+	}
+	v1 := int64(editReceipt["version"].(float64))
+	if v1 <= v0 {
+		t.Fatalf("expected version to advance: v0=%d v1=%d", v0, v1)
+	}
+
+	// Verify untouched ProseMirror image & textStyle mark survived in SQLite verbatim.
+	var rawPayload string
+	if err := c.a.db.QueryRow("SELECT payload FROM records WHERE user_id=? AND id='note-long-rich'", c.uid).Scan(&rawPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rawPayload, `"attachmentId":"img-keep-1"`) || !strings.Contains(rawPayload, `"color":"#d97706"`) {
+		t.Fatalf("edit_note lost untouched rich blocks: %s", rawPayload)
+	}
+
+	// 5. Negative safety guards: non-unique match, missing match, stale expectedVersion, atomic rollback on batch failure.
+	if msg := callMCPToolExpectError(t, c, k.Key, "edit_note", map[string]any{
+		"id":    "note-long-rich",
+		"edits": []map[string]any{{"oldText": "重复词", "newText": "X"}},
+	}); !strings.Contains(msg, "匹配到") {
+		t.Fatalf("expected ambiguity error, got %q", msg)
+	}
+	if msg := callMCPToolExpectError(t, c, k.Key, "edit_note", map[string]any{
+		"id":    "note-long-rich",
+		"edits": []map[string]any{{"oldText": "不存在的文本", "newText": "X"}},
+	}); !strings.Contains(msg, "未在正文中找到") {
+		t.Fatalf("expected not-found error, got %q", msg)
+	}
+	if msg := callMCPToolExpectError(t, c, k.Key, "edit_note", map[string]any{
+		"id":              "note-long-rich",
+		"expectedVersion": v0, // stale
+		"edits":           []map[string]any{{"oldText": "用药照常。", "newText": "用药照常（更新）。"}},
+	}); !strings.Contains(msg, "版本已变更") {
+		t.Fatalf("expected version conflict error, got %q", msg)
+	}
+	// Atomic multi-edit: edit #1 valid, edit #2 missing -> edit #1 must NOT persist.
+	_ = callMCPToolExpectError(t, c, k.Key, "edit_note", map[string]any{
+		"id": "note-long-rich",
+		"edits": []map[string]any{
+			{"oldText": "用药照常。", "newText": "不该落盘的修改"},
+			{"oldText": "绝对不存在的片段", "newText": "Y"},
+		},
+	})
+	var afterRollback struct {
+		Markdown string `json:"markdown"`
+	}
+	callMCPTool(t, c, k.Key, "read_note", map[string]any{"id": "note-long-rich", "tail": 300}, &afterRollback)
+	if strings.Contains(afterRollback.Markdown, "不该落盘的修改") || !strings.Contains(afterRollback.Markdown, "用药照常。") {
+		t.Fatalf("failed batch edit was not atomic:\n%s", afterRollback.Markdown)
+	}
+
+	// 6. append_to_note also returns a lightweight receipt without full markdown.
+	var appendReceipt map[string]any
+	callMCPTool(t, c, k.Key, "append_to_note", map[string]any{
+		"id":       "note-long-rich",
+		"markdown": "晚间补充一条",
+	}, &appendReceipt)
+	if _, leaked := appendReceipt["markdown"]; leaked {
+		t.Fatalf("append_to_note MCP receipt must not leak full markdown: %+v", appendReceipt)
+	}
+	if diffA, _ := appendReceipt["diff"].(string); !strings.Contains(diffA, "+晚间补充一条") {
+		t.Fatalf("append_to_note receipt missing diff: %+v", appendReceipt)
+	}
+
+	// 7. REST POST /api/agent/notes/{id}/edit works and returns full detail for REST callers.
+	var restEdited agentNoteDetail
+	mustJSON(t, c.agentRequest(k.Key, "POST", "/api/agent/notes/note-long-rich/edit", map[string]any{
+		"edits": []map[string]any{{"oldText": "晚间补充一条", "newText": "晚间补充（已整理）"}},
+	}), 200, &restEdited)
+	if !strings.Contains(restEdited.Markdown, "晚间补充（已整理）") {
+		t.Fatalf("REST edit_note failed: %+v", restEdited)
 	}
 }

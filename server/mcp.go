@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 type mcpRequest struct {
@@ -57,7 +59,7 @@ var yonoteMCPTools = []mcpToolDef{
 	},
 	{
 		Name:        "search_notes",
-		Description: "按关键词全文检索备忘，返回匹配的备忘 ID、标题、文件夹与摘要。",
+		Description: "按关键词全文检索备忘，返回匹配的备忘 ID、标题、总字数、文件夹与命中关键词附近的上下文摘要。",
 		scope:       "read",
 		InputSchema: map[string]any{
 			"type": "object",
@@ -71,7 +73,7 @@ var yonoteMCPTools = []mcpToolDef{
 	},
 	{
 		Name:        "read_note",
-		Description: "按备忘 ID 读取 Markdown 正文与元信息（可选指定 version 或 historyId 读取特定历史版本）。长笔记默认按 4500 字符分段返回以避免客户端截断；若返回 hasMore=true，请用返回的 nextOffset 作为 offset 继续读取后续分段。",
+		Description: "按备忘 ID 读取 Markdown 正文与元信息（可选指定 version 或 historyId 读取特定历史版本）。长笔记查看最新末尾内容请优先传 tail（例如 tail=2000）；在长笔记内定位特定段落请优先传 query（直接返回命中上下文与 offset，无需拉全文）；需要从头分段读取时使用 offset/limit（默认 4500 字符，hasMore=true 时传入 nextOffset 续读）。",
 		scope:       "read",
 		InputSchema: map[string]any{
 			"type": "object",
@@ -79,6 +81,8 @@ var yonoteMCPTools = []mcpToolDef{
 				"id":        map[string]any{"type": "string", "description": "备忘 ID"},
 				"version":   map[string]any{"type": []string{"integer", "string"}, "description": "可选：指定历史版本号（不传则读取最新正文）"},
 				"historyId": map[string]any{"type": "string", "description": "可选：指定历史 commit ID（来自 list_note_history）"},
+				"tail":      map[string]any{"type": "integer", "description": "可选：从文末倒序读取最后 N 个字符（范围 200–20000），查看日记/长笔记最新内容时优先使用，避免从头拉全文"},
+				"query":     map[string]any{"type": "string", "description": "可选：在当前备忘正文中检索关键词，仅返回命中位置的行号、offset 与前后上下文片段，无需拉取全文"},
 				"offset":    map[string]any{"type": "integer", "description": "起始字符偏移（默认 0，长笔记续读时传入上一次返回的 nextOffset）"},
 				"limit":     map[string]any{"type": "integer", "description": "单次最多返回的字符数（默认 4500，范围 500–20000；约 10–14KB，防止客户端截断）"},
 			},
@@ -132,18 +136,44 @@ var yonoteMCPTools = []mcpToolDef{
 		},
 	},
 	{
-		Name:        "update_note",
-		Description: "修改已有备忘的标题、Markdown 正文、文件夹、置顶或收藏状态（仅更新传入字段，自动留存历史版本）。",
+		Name:        "edit_note",
+		Description: "【修改已有备忘局部内容或排版的首选工具】按精确匹配的 oldText -> newText 在原备忘中局部替换（支持单次多处 edits），仅重解析受影响的文档块，完整保留未改动正文及图片/附件，并自动留存历史版本。无需读取或重写整篇长笔记。",
 		scope:       "write",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"id":       map[string]any{"type": "string", "description": "备忘 ID"},
-				"title":    map[string]any{"type": "string", "description": "新标题（可选）"},
-				"markdown": map[string]any{"type": "string", "description": "新 Markdown 正文（可选）"},
-				"folder":   map[string]any{"type": "string", "description": "目标文件夹名称（可选）"},
-				"pinned":   map[string]any{"type": "boolean", "description": "是否置顶（可选）"},
-				"starred":  map[string]any{"type": "boolean", "description": "是否收藏（可选）"},
+				"id": map[string]any{"type": "string", "description": "备忘 ID"},
+				"edits": map[string]any{
+					"type":        "array",
+					"description": "要按顺序应用的局部替换列表（每条 oldText 必须在当前正文中精确唯一匹配；若匹配多处请补充前后上下文）",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"oldText": map[string]any{"type": "string", "description": "原文中要被替换的精确 Markdown 片段（必须唯一匹配）"},
+							"newText": map[string]any{"type": "string", "description": "替换后的新 Markdown 片段（传空字符串表示删除该片段）"},
+						},
+						"required": []string{"oldText", "newText"},
+					},
+				},
+				"expectedVersion": map[string]any{"type": "integer", "description": "可选：乐观锁期望版本号（来自 read_note），若期间被其他设备修改则拒绝覆盖"},
+			},
+			"required": []string{"id", "edits"},
+		},
+	},
+	{
+		Name:        "update_note",
+		Description: "修改已有备忘的标题、文件夹、置顶/收藏状态，或整篇覆写 Markdown 正文（自动留存历史版本）。注意：若只需修改/排版局部段落，请务必优先使用 edit_note，不要用本工具整篇重写长笔记。",
+		scope:       "write",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":              map[string]any{"type": "string", "description": "备忘 ID"},
+				"title":           map[string]any{"type": "string", "description": "新标题（可选）"},
+				"markdown":        map[string]any{"type": "string", "description": "整篇新 Markdown 正文（可选；局部改动请改用 edit_note）"},
+				"folder":          map[string]any{"type": "string", "description": "目标文件夹名称（可选）"},
+				"pinned":          map[string]any{"type": "boolean", "description": "是否置顶（可选）"},
+				"starred":         map[string]any{"type": "boolean", "description": "是否收藏（可选）"},
+				"expectedVersion": map[string]any{"type": "integer", "description": "可选：乐观锁期望版本号，若期间被其他设备修改则拒绝覆盖"},
 			},
 			"required": []string{"id"},
 		},
@@ -445,6 +475,176 @@ func sliceNoteForMCP(note agentNoteDetail, offset, limit int) map[string]any {
 	return out
 }
 
+func sliceNoteTailForMCP(note agentNoteDetail, tail int) map[string]any {
+	if tail < 200 {
+		tail = 200
+	}
+	if tail > 20000 {
+		tail = 20000
+	}
+	runes := []rune(note.Markdown)
+	total := len(runes)
+	start := total - tail
+	if start < 0 {
+		start = 0
+	}
+	if start > 0 {
+		searchEnd := start + 200
+		if searchEnd > total-100 {
+			searchEnd = total - 100
+		}
+		for i := start; i < searchEnd; i++ {
+			if runes[i] == '\n' {
+				start = i + 1
+				break
+			}
+		}
+	}
+	chunk := string(runes[start:])
+	return map[string]any{
+		"id":            note.ID,
+		"title":         note.Title,
+		"markdown":      chunk,
+		"folderId":      note.FolderID,
+		"folder":        note.Folder,
+		"pinned":        note.Pinned,
+		"starred":       note.Starred,
+		"updatedAt":     note.UpdatedAt,
+		"version":       note.Version,
+		"totalChars":    total,
+		"offset":        start,
+		"returnedChars": total - start,
+		"hasBefore":     start > 0,
+		"hasMore":       false,
+	}
+}
+
+func searchNoteInMCP(note agentNoteDetail, query string, maxMatches int) map[string]any {
+	if maxMatches <= 0 || maxMatches > 10 {
+		maxMatches = 5
+	}
+	qTrim := strings.TrimSpace(query)
+	qLower := strings.ToLower(qTrim)
+	md := note.Markdown
+	mdLower := strings.ToLower(md)
+	rs := []rune(md)
+	total := len(rs)
+	qRunes := utf8.RuneCountInString(qLower)
+
+	type noteMatch struct {
+		Index   int    `json:"index"`
+		Offset  int    `json:"offset"`
+		Line    int    `json:"line"`
+		Snippet string `json:"snippet"`
+	}
+	matches := []noteMatch{}
+	totalMatches := 0
+	if qLower != "" {
+		searchFrom := 0
+		for searchFrom <= len(mdLower) {
+			rel := strings.Index(mdLower[searchFrom:], qLower)
+			if rel < 0 {
+				break
+			}
+			absByte := searchFrom + rel
+			totalMatches++
+			if len(matches) < maxMatches {
+				runeOffset := utf8.RuneCountInString(mdLower[:absByte])
+				if runeOffset > total {
+					runeOffset = total
+				}
+				line := strings.Count(mdLower[:absByte], "\n") + 1
+				start := runeOffset - 160
+				if start < 0 {
+					start = 0
+				}
+				if start > 0 {
+					limitFwd := start + 80
+					if limitFwd > runeOffset {
+						limitFwd = runeOffset
+					}
+					for i := start; i < limitFwd; i++ {
+						if rs[i] == '\n' {
+							start = i + 1
+							break
+						}
+					}
+				}
+				end := runeOffset + qRunes + 220
+				if end > total {
+					end = total
+				}
+				if end < total {
+					limitBack := end - 80
+					if limitBack < runeOffset+qRunes {
+						limitBack = runeOffset + qRunes
+					}
+					for i := end; i > limitBack; i-- {
+						if rs[i-1] == '\n' {
+							end = i - 1
+							break
+						}
+					}
+				}
+				matches = append(matches, noteMatch{
+					Index:   totalMatches,
+					Offset:  runeOffset,
+					Line:    line,
+					Snippet: string(rs[start:end]),
+				})
+			}
+			searchFrom = absByte + len(qLower)
+		}
+	}
+	return map[string]any{
+		"id":           note.ID,
+		"title":        note.Title,
+		"folderId":     note.FolderID,
+		"folder":       note.Folder,
+		"pinned":       note.Pinned,
+		"starred":      note.Starred,
+		"updatedAt":    note.UpdatedAt,
+		"version":      note.Version,
+		"totalChars":   total,
+		"query":        qTrim,
+		"totalMatches": totalMatches,
+		"matches":      matches,
+	}
+}
+
+func mcpWriteReceipt(out agentNoteWriteOutcome, includeDiff bool) map[string]any {
+	d := out.Detail
+	totalChars := utf8.RuneCountInString(d.Markdown)
+	res := map[string]any{
+		"id":         d.ID,
+		"title":      d.Title,
+		"folderId":   d.FolderID,
+		"folder":     d.Folder,
+		"pinned":     d.Pinned,
+		"starred":    d.Starred,
+		"updatedAt":  d.UpdatedAt,
+		"version":    d.Version,
+		"totalChars": totalChars,
+	}
+	if out.AppliedEdits > 0 {
+		res["appliedEdits"] = out.AppliedEdits
+	}
+	if includeDiff {
+		diffRes := computeUnifiedDiff(out.OldMarkdown, d.Markdown, 2)
+		res["addedLines"] = diffRes.AddedLines
+		res["removedLines"] = diffRes.RemovedLines
+		res["unchanged"] = diffRes.Identical
+		if diffRes.Unified != "" {
+			chunk, _, _, hasMore, _ := sliceRunesWithLineBreak(diffRes.Unified, 0, 3000)
+			res["diff"] = chunk
+			if hasMore {
+				res["diffTruncated"] = true
+			}
+		}
+	}
+	return res
+}
+
 func sliceDiffForMCP(d agentNoteDiffResult, offset, limit int) map[string]any {
 	if offset < 0 {
 		offset = 0
@@ -515,6 +715,44 @@ func (a *app) execMCPTool(p agentPrincipal, name string, args map[string]any) (a
 		}
 		return def
 	}
+	int64Ptr := func(k string) *int64 {
+		switch v := args[k].(type) {
+		case float64:
+			n := int64(v)
+			return &n
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+				return &n
+			}
+		}
+		return nil
+	}
+	parseEdits := func() ([]noteTextEdit, error) {
+		rawList, ok := args["edits"].([]any)
+		if !ok || len(rawList) == 0 {
+			return nil, bad("edits 必须为非空数组，每项包含 oldText 和 newText")
+		}
+		edits := make([]noteTextEdit, 0, len(rawList))
+		for _, item := range rawList {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, bad("edits 数组元素格式错误")
+			}
+			oldText, hasOld := m["oldText"].(string)
+			if !hasOld {
+				oldText, hasOld = m["old_text"].(string)
+			}
+			newText, hasNew := m["newText"].(string)
+			if !hasNew {
+				newText, hasNew = m["new_text"].(string)
+			}
+			if !hasOld || !hasNew {
+				return nil, bad("每处 edit 必须同时提供字符串字段 oldText 和 newText")
+			}
+			edits = append(edits, noteTextEdit{OldText: oldText, NewText: newText})
+		}
+		return edits, nil
+	}
 
 	require := func(scope string) error {
 		if !p.hasScope(scope) {
@@ -547,6 +785,12 @@ func (a *app) execMCPTool(p agentPrincipal, name string, args map[string]any) (a
 		if err != nil {
 			return nil, err
 		}
+		if q := strings.TrimSpace(str("query")); q != "" {
+			return searchNoteInMCP(note, q, intVal("limit", 5)), nil
+		}
+		if tail := intVal("tail", 0); tail > 0 {
+			return sliceNoteTailForMCP(note, tail), nil
+		}
 		return sliceNoteForMCP(note, intVal("offset", 0), intVal("limit", 4500)), nil
 	case "list_note_history":
 		if e := require("read"); e != nil {
@@ -566,29 +810,59 @@ func (a *app) execMCPTool(p agentPrincipal, name string, args map[string]any) (a
 		if e := require("write"); e != nil {
 			return nil, e
 		}
-		return a.agentCreateNote(p, str("title"), str("markdown"), str("folderId"), str("folder"), boolVal("pinned", false), boolVal("starred", false))
+		created, err := a.agentCreateNote(p, str("title"), str("markdown"), str("folderId"), str("folder"), boolVal("pinned", false), boolVal("starred", false))
+		if err != nil {
+			return nil, err
+		}
+		return mcpWriteReceipt(agentNoteWriteOutcome{Detail: created}, false), nil
+	case "edit_note":
+		if e := require("write"); e != nil {
+			return nil, e
+		}
+		edits, err := parseEdits()
+		if err != nil {
+			return nil, err
+		}
+		out, err := a.agentEditNote(p, str("id"), edits, int64Ptr("expectedVersion"))
+		if err != nil {
+			return nil, err
+		}
+		return mcpWriteReceipt(out, true), nil
 	case "update_note":
 		if e := require("write"); e != nil {
 			return nil, e
 		}
-		return a.agentUpdateNote(p, str("id"), notePatch{
-			Title:    strPtr("title"),
-			Markdown: strPtr("markdown"),
-			FolderID: strPtr("folderId"),
-			Folder:   strPtr("folder"),
-			Pinned:   boolPtr("pinned"),
-			Starred:  boolPtr("starred"),
+		out, err := a.agentUpdateNoteWithOutcome(p, str("id"), notePatch{
+			Title:           strPtr("title"),
+			Markdown:        strPtr("markdown"),
+			FolderID:        strPtr("folderId"),
+			Folder:          strPtr("folder"),
+			Pinned:          boolPtr("pinned"),
+			Starred:         boolPtr("starred"),
+			ExpectedVersion: int64Ptr("expectedVersion"),
 		})
+		if err != nil {
+			return nil, err
+		}
+		return mcpWriteReceipt(out, true), nil
 	case "append_to_note":
 		if e := require("write"); e != nil {
 			return nil, e
 		}
-		return a.agentAppendNote(p, str("id"), str("markdown"), boolVal("timestamp", false))
+		out, err := a.agentAppendNoteWithOutcome(p, str("id"), str("markdown"), boolVal("timestamp", false))
+		if err != nil {
+			return nil, err
+		}
+		return mcpWriteReceipt(out, true), nil
 	case "append_daily_diary":
 		if e := require("write"); e != nil {
 			return nil, e
 		}
-		return a.agentAppendDiary(p, str("markdown"), str("date"), str("folder"), boolVal("timestamp", true))
+		out, err := a.agentAppendDiaryWithOutcome(p, str("markdown"), str("date"), str("folder"), boolVal("timestamp", true))
+		if err != nil {
+			return nil, err
+		}
+		return mcpWriteReceipt(out, true), nil
 	case "trash_note":
 		if e := require("write"); e != nil {
 			return nil, e

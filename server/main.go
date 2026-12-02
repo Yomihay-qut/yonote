@@ -30,7 +30,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var appVersion = "1.1.1"
+var appVersion = "1.1.2"
 
 type app struct {
 	db               *sql.DB
@@ -344,6 +344,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/agent/notes/{id}/diff", a.authAgent("read", a.httpAgentNoteDiff))
 	mux.HandleFunc("POST /api/agent/notes", a.authAgent("write", a.httpAgentCreateNote))
 	mux.HandleFunc("PATCH /api/agent/notes/{id}", a.authAgent("write", a.httpAgentUpdateNote))
+	mux.HandleFunc("POST /api/agent/notes/{id}/edit", a.authAgent("write", a.httpAgentEditNote))
 	mux.HandleFunc("POST /api/agent/notes/{id}/append", a.authAgent("write", a.httpAgentAppendNote))
 	mux.HandleFunc("POST /api/agent/diary/append", a.authAgent("write", a.httpAgentAppendDiary))
 	mux.HandleFunc("DELETE /api/agent/notes/{id}", a.authAgent("write", a.httpAgentTrashNote))
