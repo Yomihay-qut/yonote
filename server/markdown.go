@@ -144,6 +144,26 @@ func markdownToDoc(md string) map[string]any {
 			nodes = append(nodes, map[string]any{"type": "orderedList", "content": items})
 			continue
 		}
+		// GFM table
+		if i+1 < len(lines) && strings.Contains(trimmed, "|") && isTableDelimiterLine(lines[i+1]) {
+			headerCells := splitTableCells(trimmed)
+			if len(headerCells) > 0 {
+				var rows []any
+				rows = append(rows, buildTableRowNode("tableHeader", headerCells, len(headerCells)))
+				i += 2
+				for i < len(lines) {
+					rowTrim := strings.TrimSpace(lines[i])
+					if rowTrim == "" || !strings.Contains(rowTrim, "|") {
+						break
+					}
+					cells := splitTableCells(rowTrim)
+					rows = append(rows, buildTableRowNode("tableCell", cells, len(headerCells)))
+					i++
+				}
+				nodes = append(nodes, map[string]any{"type": "table", "content": rows})
+				continue
+			}
+		}
 		// Regular paragraph (each non-empty line becomes a paragraph to match mobile note ergonomics)
 		nodes = append(nodes, paragraphNode(line))
 		i++
@@ -160,6 +180,73 @@ func paragraphNode(text string) map[string]any {
 		return map[string]any{"type": "paragraph"}
 	}
 	return map[string]any{"type": "paragraph", "content": inline}
+}
+
+var reTableDelimCell = regexp.MustCompile(`^:?-{3,}:?$`)
+
+func splitTableCells(line string) []string {
+	s := strings.TrimSpace(line)
+	s = strings.TrimPrefix(s, "|")
+	if strings.HasSuffix(s, "|") && !strings.HasSuffix(s, `\|`) {
+		s = strings.TrimSuffix(s, "|")
+	}
+	var cells []string
+	var buf strings.Builder
+	inCode := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\\' && i+1 < len(s) && s[i+1] == '|' {
+			buf.WriteByte('|')
+			i++
+			continue
+		}
+		if ch == '`' {
+			inCode = !inCode
+			buf.WriteByte(ch)
+			continue
+		}
+		if ch == '|' && !inCode {
+			cells = append(cells, strings.TrimSpace(buf.String()))
+			buf.Reset()
+			continue
+		}
+		buf.WriteByte(ch)
+	}
+	cells = append(cells, strings.TrimSpace(buf.String()))
+	return cells
+}
+
+func isTableDelimiterLine(line string) bool {
+	s := strings.TrimSpace(line)
+	if !strings.Contains(s, "-") || !strings.Contains(s, "|") {
+		return false
+	}
+	cells := splitTableCells(s)
+	if len(cells) == 0 {
+		return false
+	}
+	for _, c := range cells {
+		if !reTableDelimCell.MatchString(strings.TrimSpace(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func buildTableRowNode(cellType string, cells []string, cols int) map[string]any {
+	out := make([]any, cols)
+	for i := 0; i < cols; i++ {
+		txt := ""
+		if i < len(cells) {
+			txt = cells[i]
+		}
+		out[i] = map[string]any{
+			"type":    cellType,
+			"attrs":   map[string]any{"colspan": 1, "rowspan": 1},
+			"content": []any{paragraphNode(txt)},
+		}
+	}
+	return map[string]any{"type": "tableRow", "content": out}
 }
 
 // parseInline converts basic inline Markdown (**bold**, *italic*, ~~strike~~, `code`) to TipTap text nodes.
@@ -451,6 +538,59 @@ func renderBlock(v any, indent string) string {
 		return indent + "```" + lang + "\n" + renderInline(children) + "\n" + indent + "```"
 	case "horizontalRule":
 		return indent + "---"
+	case "table":
+		var rows [][]string
+		maxCols := 0
+		for _, rowNode := range children {
+			rm, ok := rowNode.(map[string]any)
+			if !ok {
+				continue
+			}
+			var cells []string
+			for _, cellNode := range asSlice(rm["content"]) {
+				cm, ok := cellNode.(map[string]any)
+				if !ok {
+					continue
+				}
+				var parts []string
+				for _, inner := range asSlice(cm["content"]) {
+					if s := strings.TrimSpace(renderBlock(inner, "")); s != "" {
+						parts = append(parts, strings.ReplaceAll(s, "\n", " "))
+					}
+				}
+				txt := strings.ReplaceAll(strings.Join(parts, " "), "|", `\|`)
+				cells = append(cells, txt)
+			}
+			if len(cells) > maxCols {
+				maxCols = len(cells)
+			}
+			if len(cells) > 0 {
+				rows = append(rows, cells)
+			}
+		}
+		if len(rows) == 0 || maxCols == 0 {
+			return ""
+		}
+		formatRow := func(cells []string) string {
+			padded := make([]string, maxCols)
+			for i := 0; i < maxCols; i++ {
+				if i < len(cells) {
+					padded[i] = cells[i]
+				}
+			}
+			return indent + "| " + strings.Join(padded, " | ") + " |"
+		}
+		delim := make([]string, maxCols)
+		for i := range delim {
+			delim[i] = "---"
+		}
+		lines := make([]string, 0, len(rows)+1)
+		lines = append(lines, formatRow(rows[0]))
+		lines = append(lines, indent+"| "+strings.Join(delim, " | ")+" |")
+		for _, r := range rows[1:] {
+			lines = append(lines, formatRow(r))
+		}
+		return strings.Join(lines, "\n")
 	case "image":
 		id, _ := attrs["attachmentId"].(string)
 		alt, _ := attrs["alt"].(string)
@@ -553,8 +693,10 @@ func docPlainText(v any) string {
 	}
 	sep := ""
 	typ, _ := node["type"].(string)
-	if typ == "doc" || typ == "bulletList" || typ == "orderedList" || typ == "taskList" || typ == "blockquote" {
+	if typ == "doc" || typ == "bulletList" || typ == "orderedList" || typ == "taskList" || typ == "blockquote" || typ == "table" {
 		sep = "\n"
+	} else if typ == "tableRow" {
+		sep = " | "
 	}
 	parts := make([]string, 0, len(children))
 	for _, c := range children {

@@ -1,7 +1,7 @@
 import type { Editor } from '@tiptap/react'
-import { MarkdownManager } from '@tiptap/markdown'
 import { Capacitor } from '@capacitor/core'
 import i18n, { currentLocale } from './i18n'
+import { serializeDocToMarkdown } from './markdown'
 import { normalizePaperToken, paperOptionFor } from './palette'
 import type { LocalRecord } from './types'
 
@@ -237,6 +237,25 @@ export function buildPrintableHTML({
   .doc-body h1 { font-size: 16pt; }
   .doc-body h2 { font-size: 13.5pt; }
   .doc-body h3 { font-size: 11.5pt; }
+  .doc-body h4, .doc-body h5, .doc-body h6 { font-size: 10.5pt; }
+  .doc-body table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.75em 0;
+    font-size: 9.5pt;
+    break-inside: avoid;
+  }
+  .doc-body th, .doc-body td {
+    border: 1px solid rgba(0, 0, 0, 0.16);
+    padding: 5pt 7pt;
+    text-align: left;
+    vertical-align: top;
+  }
+  .doc-body th {
+    background: rgba(0, 0, 0, 0.045);
+    font-weight: 600;
+  }
+  .doc-body th > p, .doc-body td > p { margin: 0; }
   .doc-body ul,
   .doc-body ol {
     margin: 0.3em 0 0.65em;
@@ -490,9 +509,8 @@ export async function exportNote(
   const title = record.value.title || i18n.t('notes.untitled')
   const name = safeFilename(title)
   if (type === 'md') {
-    const markdown = new MarkdownManager({ extensions: editor.extensionManager.baseExtensions })
     await downloadBlob(
-      new Blob(['# ' + title + '\n\n' + markdown.serialize(editor.getJSON())], {
+      new Blob(['# ' + title + '\n\n' + serializeDocToMarkdown(editor.getJSON())], {
         type: 'text/markdown;charset=utf-8',
       }),
       name + '.md',

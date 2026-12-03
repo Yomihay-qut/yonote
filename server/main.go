@@ -30,7 +30,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var appVersion = "1.1.2"
+var appVersion = "1.2.0"
 
 type app struct {
 	db               *sql.DB

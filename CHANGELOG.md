@@ -2,6 +2,18 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.2.0] - 2026-12-03
+
+全面升级为 Typora 风格 Markdown 编辑体验：实现双向无损 Markdown 复制/粘贴、原生 GFM 表格编辑与前后端互通、以及 `Ctrl+/` 源码模式即时切换，彻底消除粘贴变纯文本与多余空行问题。
+
+### Added
+- **Typora 风格双向 Markdown 剪贴板（`web/src/markdown.ts` & `web/src/paste.ts`）**：复制选区时在 `text/plain` 写入规范 Markdown（同时保留 `text/html` 内部富文本切片），行内局部选区自动避免强加块级前缀；粘贴 Markdown 文本（含网页/AI 对话框外层壳包装 HTML）自动渲染为对应富文本结构，支持单换行软换行无损保留、`Ctrl+Shift+V` 纯文本粘贴与代码块字面量保护，并过滤多余空行与 `&nbsp;` 占位行。
+- **GFM 表格全链路支持**：前端接入 `@tiptap/extension-table`（`TableKit`），支持粘贴/源码/工具栏插入表格、悬浮表格操作条（增删行/列、删除表格）及 H1–H6 标题与表格打印/导出样式；后端 `server/markdown.go` 同步补齐 GFM 表格双向解析、序列化与 FTS5 全文检索提取，MCP 与网页端完全互通。
+- **源码模式切换（`Ctrl+/` / `Cmd+/`）**：支持在所见即所得与 Markdown 源码视图之间一键切换；只看不改返回时零损耗保留原始 ProseMirror AST，本地图片与附件路径通过 `attachments/<id>` 双向无损还原，遇到字体色/高亮等 Markdown 无法表达的样式时显示提示条，并接入防抖自动保存与远端同步。
+
+### Changed
+- **`.md` 导出引擎升级**：`web/src/export.ts` 复用统一 `serializeDocToMarkdown`，消除导出文件中的 `&nbsp;` 空段与多余连续空行，并完善四语（简中/英/日/韩）词条覆盖。
+
 ## [v1.1.2] - 2026-12-02
 
 全面升级 MCP 长笔记整理体验：新增块级精准局部编辑、末尾倒读与篇内检索定位，并将写回执改为轻量 Diff，彻底消除长笔记小改动反复拉全文、手抄重写的 Token 与时间浪费。

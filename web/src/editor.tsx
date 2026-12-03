@@ -19,6 +19,8 @@ import {
   ChevronDown,
   ChevronUp,
   Clock3,
+  Code2,
+  Eye,
   FileDown,
   ImagePlus,
   MoreHorizontal,
@@ -29,6 +31,7 @@ import {
   Search,
   Share2,
   Star,
+  Table2,
   Trash2,
   Type,
   Undo2,
@@ -36,6 +39,12 @@ import {
 } from 'lucide-react'
 import { editorExtensions, searchKey } from './editor-extensions'
 import { StylePanel, lineSpacings, PAPER_LABEL_KEYS, type ColorTray, type LineSpacingKey } from './StylePanel'
+import {
+  collectAttachmentSizes,
+  hasLossyRichFormatting,
+  parseMarkdownToDocJSON,
+  serializeDocToMarkdown,
+} from './markdown'
 import { addFile } from './media'
 import { normalizePaperToken, paperOptionFor } from './palette'
 import { canonicalJSON, countChars, emptyDoc, type NoteDB } from './store'
@@ -92,11 +101,21 @@ export function NoteEditor({
     [findOpen, setFindOpen] = useState(false),
     [exportOpen, setExport] = useState(false),
     [exportKeepPaper, setExportKeepPaper] = useState(true),
-    [original, setOriginal] = useState(false)
+    [original, setOriginal] = useState(false),
+    [sourceMode, setSourceMode] = useState(false),
+    [sourceText, setSourceText] = useState(''),
+    [sourceLossy, setSourceLossy] = useState(false)
   const section = useRef<HTMLElement>(null)
   const editorMenu = useRef<HTMLButtonElement>(null)
   const editorMenuId = useId()
   const findInput = useRef<HTMLInputElement>(null)
+  const sourceTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const sourceModeRef = useRef(false)
+  sourceModeRef.current = sourceMode
+  const sourceTextRef = useRef(sourceText)
+  sourceTextRef.current = sourceText
+  const sourceDirtyRef = useRef(false)
+  const sourceAttachmentSizesRef = useRef<Map<string, number>>(new Map())
   const exportDialog = useRef<ModalHandle>(null)
   const styleMounted = useInputDock(styleOpen, section)
   const restoreKeyboard = useRef(false)
@@ -107,6 +126,19 @@ export function NoteEditor({
   useLayoutEffect(() => {
     if (findOpen) findInput.current?.focus({ preventScroll: true })
   }, [findOpen])
+  useLayoutEffect(() => {
+    const el = sourceTextareaRef.current
+    if (!sourceMode || !el) return
+    el.style.height = 'auto'
+    el.style.height = Math.max(260, el.scrollHeight) + 'px'
+  }, [sourceMode, sourceText])
+  useEffect(() => {
+    setSourceMode(false)
+    sourceModeRef.current = false
+    sourceDirtyRef.current = false
+    setSourceText('')
+    setSourceLossy(false)
+  }, [record.id])
   useEffect(() => {
     return registerBackHandler('editor', () => {
       if (styleOpen) closeStyle()
@@ -139,6 +171,11 @@ export function NoteEditor({
         async () => {
           const current = editorRef.current
           if (!current || current.isDestroyed) return
+          if (sourceModeRef.current && sourceDirtyRef.current) {
+            const parsed = parseMarkdownToDocJSON(sourceTextRef.current, sourceAttachmentSizesRef.current) as Doc
+            current.commands.setContent(parsed, { emitUpdate: false })
+            sourceDirtyRef.current = false
+          }
           const content = current.getJSON() as Doc
           lastUpdate.current = Date.now()
           lastContentObjRef.current = content
@@ -238,6 +275,7 @@ export function NoteEditor({
       const searchState = searchKey.getState(ed.state)
       return {
         task: ed.isActive('taskList'),
+        inTable: ed.isActive('table'),
         undo: ed.can().undo(),
         redo: ed.can().redo(),
         hitCount: searchState?.hits.length ?? 0,
@@ -282,6 +320,14 @@ export function NoteEditor({
           // Ignore if previous offset is no longer valid in the remote document.
         }
         if (scroller) scroller.scrollTop = savedScroll
+        if (sourceModeRef.current && !sourceDirtyRef.current) {
+          const syncedDoc = editor.getJSON()
+          sourceAttachmentSizesRef.current = collectAttachmentSizes(syncedDoc)
+          setSourceLossy(hasLossyRichFormatting(syncedDoc))
+          const md = serializeDocToMarkdown(syncedDoc)
+          sourceTextRef.current = md
+          setSourceText(md)
+        }
       }
     }
     if (record.value.title !== titleRef.current) {
@@ -367,12 +413,44 @@ export function NoteEditor({
     }
   }
   const toggleStyle = () => {
+    if (sourceMode) return
     if (styleOpen) {
       closeStyle()
     } else {
       restoreKeyboard.current = !!editor?.isFocused
       setStyle(true)
       void hideKeyboard()
+    }
+  }
+  const syncSourceToEditor = () => {
+    if (!editor || editor.isDestroyed || !sourceDirtyRef.current) return false
+    const parsed = parseMarkdownToDocJSON(sourceTextRef.current, sourceAttachmentSizesRef.current) as Doc
+    editor.commands.setContent(parsed, { emitUpdate: false })
+    sourceDirtyRef.current = false
+    scheduleSave()
+    return true
+  }
+  const toggleSourceMode = () => {
+    if (!editor || editor.isDestroyed) return
+    closeStyle(false)
+    setMenu(false)
+    if (!sourceMode) {
+      setFindOpen(false)
+      const doc = editor.getJSON()
+      sourceAttachmentSizesRef.current = collectAttachmentSizes(doc)
+      setSourceLossy(hasLossyRichFormatting(doc))
+      const md = serializeDocToMarkdown(doc)
+      sourceTextRef.current = md
+      sourceDirtyRef.current = false
+      setSourceText(md)
+      setSourceMode(true)
+      requestAnimationFrame(() => sourceTextareaRef.current?.focus({ preventScroll: true }))
+    } else {
+      syncSourceToEditor()
+      setSourceMode(false)
+      requestAnimationFrame(() => {
+        if (!editor.isDestroyed) editor.commands.focus(undefined, { scrollIntoView: false })
+      })
     }
   }
   const paper = normalizePaperToken(record.value.bgColor)
@@ -385,7 +463,13 @@ export function NoteEditor({
       data-paper={paper || undefined}
       aria-label={t('editor.noteEditorAria')}
       onKeyDown={(event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key === '/') {
+          event.preventDefault()
+          toggleSourceMode()
+          return
+        }
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+          if (sourceMode) return
           event.preventDefault()
           closeStyle(false)
           setMenu(false)
@@ -404,12 +488,23 @@ export function NoteEditor({
               {connected && !record.dirty ? t('editor.synced') : t('editor.savedLocal')}
             </span>
             <div className="editor-actions">
-              <IconButton label={t('editor.undo')} disabled={!state?.undo} onClick={() => editor?.commands.undo()}>
-                <Undo2 size={19} />
+              <IconButton
+                label={sourceMode ? t('editor.previewMode') : t('editor.sourceMode')}
+                active={sourceMode}
+                onClick={toggleSourceMode}
+              >
+                {sourceMode ? <Eye size={19} /> : <Code2 size={19} />}
               </IconButton>
-              <IconButton label={t('editor.redo')} disabled={!state?.redo} onClick={() => editor?.commands.redo()}>
-                <Redo2 size={19} />
-              </IconButton>
+              {!sourceMode && (
+                <>
+                  <IconButton label={t('editor.undo')} disabled={!state?.undo} onClick={() => editor?.commands.undo()}>
+                    <Undo2 size={19} />
+                  </IconButton>
+                  <IconButton label={t('editor.redo')} disabled={!state?.redo} onClick={() => editor?.commands.redo()}>
+                    <Redo2 size={19} />
+                  </IconButton>
+                </>
+              )}
               <div className="menu-anchor">
                 <IconButton ref={editorMenu} id={editorMenuId + '-trigger'} popup={editorMenuId}
                   label={t('editor.moreActions')} expanded={menu} onClick={() => {
@@ -430,10 +525,16 @@ export function NoteEditor({
                     <Star size={17} />
                     {record.value.starred ? t('context.unstar') : t('context.star')}
                   </button>
-                  <button role="menuitem" onClick={() => setFindOpen(true)}>
-                    <Search size={17} />
-                    {t('editor.findInNote')}
+                  <button role="menuitem" onClick={toggleSourceMode}>
+                    {sourceMode ? <Eye size={17} /> : <Code2 size={17} />}
+                    {sourceMode ? t('editor.previewMode') : t('editor.sourceMode')}
                   </button>
+                  {!sourceMode && (
+                    <button role="menuitem" onClick={() => setFindOpen(true)}>
+                      <Search size={17} />
+                      {t('editor.findInNote')}
+                    </button>
+                  )}
                   <button role="menuitem" onClick={onHistory}>
                     <Clock3 size={17} />
                     {t('editor.history')}
@@ -525,6 +626,10 @@ export function NoteEditor({
           if (!down || down.insideProse || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return
           const sel = window.getSelection()
           if (sel && !sel.isCollapsed) return
+          if (sourceModeRef.current) {
+            sourceTextareaRef.current?.focus({ preventScroll: true })
+            return
+          }
           if (!editor || editor.isDestroyed) return
           const prose = editor.view.dom
           const proseRect = prose.getBoundingClientRect()
@@ -586,7 +691,45 @@ export function NoteEditor({
                 void writer.flush().catch(() => {})
             }}
           >
-            <div onFocusCapture={() => closeStyle(false)}><EditorContent editor={editor} /></div>
+            {sourceMode && (
+              <div className="source-editor-wrap">
+                {sourceLossy && <div className="source-hint">{t('editor.sourceModeHint')}</div>}
+                <textarea
+                  ref={sourceTextareaRef}
+                  className="source-editor"
+                  aria-label={t('editor.sourceMode')}
+                  placeholder={t('editor.sourcePlaceholder')}
+                  spellCheck={false}
+                  value={sourceText}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    setSourceText(val)
+                    sourceTextRef.current = val
+                    sourceDirtyRef.current = true
+                    scheduleSave()
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                      e.preventDefault()
+                      const el = e.currentTarget
+                      const start = el.selectionStart
+                      const end = el.selectionEnd
+                      const next = el.value.slice(0, start) + '  ' + el.value.slice(end)
+                      setSourceText(next)
+                      sourceTextRef.current = next
+                      sourceDirtyRef.current = true
+                      scheduleSave()
+                      requestAnimationFrame(() => {
+                        el.selectionStart = el.selectionEnd = start + 2
+                      })
+                    }
+                  }}
+                />
+              </div>
+            )}
+            <div hidden={sourceMode} onFocusCapture={() => closeStyle(false)}>
+              <EditorContent editor={editor} />
+            </div>
           </div>
           {wordCount > 0 && (
             <footer className="word-count">{t('editor.charCount', { count: wordCount })}</footer>
@@ -619,50 +762,103 @@ export function NoteEditor({
         </div>
       )}
       <div className="editor-bottom">
+        {!sourceMode && state?.inTable && editor && (
+          <div
+            className="table-bar glass"
+            onPointerDown={(e) => {
+              if ((e.target as HTMLElement).closest('button')) e.preventDefault()
+            }}
+          >
+            <button type="button" onClick={() => editor.chain().focus().addRowAfter().run()}>
+              {t('editor.tableAddRow')}
+            </button>
+            <button type="button" onClick={() => editor.chain().focus().deleteRow().run()}>
+              {t('editor.tableDeleteRow')}
+            </button>
+            <span className="toolbar-divider" />
+            <button type="button" onClick={() => editor.chain().focus().addColumnAfter().run()}>
+              {t('editor.tableAddCol')}
+            </button>
+            <button type="button" onClick={() => editor.chain().focus().deleteColumn().run()}>
+              {t('editor.tableDeleteCol')}
+            </button>
+            <span className="toolbar-divider" />
+            <button type="button" className="text-danger" onClick={() => editor.chain().focus().deleteTable().run()}>
+              {t('editor.tableDelete')}
+            </button>
+          </div>
+        )}
         <div
           className="editor-toolbar glass"
           onPointerDown={(e) => {
             if ((e.target as HTMLElement).closest('button')) e.preventDefault()
           }}
         >
-          <IconButton label={t('editor.styleToolbar')} expanded={styleOpen} onClick={toggleStyle}>
-            <Type size={22} />
+          {!sourceMode && (
+            <>
+              <IconButton label={t('editor.styleToolbar')} expanded={styleOpen} onClick={toggleStyle}>
+                <Type size={22} />
+              </IconButton>
+              <IconButton
+                label={t('editor.insertTask')}
+                active={state?.task}
+                onClick={() => {
+                  const chain = editor?.chain()
+                  if (chain) (styleOpen ? chain : chain.focus()).toggleTaskList().run()
+                }}
+              >
+                <CheckCheck size={23} />
+              </IconButton>
+              <IconButton
+                label={t('editor.insertTable')}
+                active={state?.inTable}
+                onClick={() => {
+                  const chain = editor?.chain()
+                  if (chain) (styleOpen ? chain : chain.focus()).insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
+                }}
+              >
+                <Table2 size={21} />
+              </IconButton>
+              <span className="toolbar-divider" />
+              <IconButton
+                label={t('editor.insertImage')}
+                onClick={() => {
+                  if (inputRef.current) {
+                    inputRef.current.accept = 'image/*'
+                    inputRef.current.click()
+                  }
+                }}
+              >
+                <ImagePlus size={22} />
+              </IconButton>
+              <IconButton
+                label={t('editor.insertAttachment')}
+                onClick={() => {
+                  if (inputRef.current) {
+                    inputRef.current.accept = '*/*'
+                    inputRef.current.click()
+                  }
+                }}
+              >
+                <Paperclip size={22} />
+              </IconButton>
+              <span className="toolbar-divider" />
+            </>
+          )}
+          <IconButton
+            label={sourceMode ? t('editor.previewMode') : t('editor.sourceMode')}
+            active={sourceMode}
+            onClick={toggleSourceMode}
+          >
+            {sourceMode ? <Eye size={21} /> : <Code2 size={21} />}
           </IconButton>
           <IconButton
-            label={t('editor.insertTask')}
-            active={state?.task}
+            label={t('editor.exportNote')}
             onClick={() => {
-              const chain = editor?.chain()
-              if (chain) (styleOpen ? chain : chain.focus()).toggleTaskList().run()
+              syncSourceToEditor()
+              setExport(true)
             }}
           >
-            <CheckCheck size={23} />
-          </IconButton>
-          <span className="toolbar-divider" />
-          <IconButton
-            label={t('editor.insertImage')}
-            onClick={() => {
-              if (inputRef.current) {
-                inputRef.current.accept = 'image/*'
-                inputRef.current.click()
-              }
-            }}
-          >
-            <ImagePlus size={22} />
-          </IconButton>
-          <IconButton
-            label={t('editor.insertAttachment')}
-            onClick={() => {
-              if (inputRef.current) {
-                inputRef.current.accept = '*/*'
-                inputRef.current.click()
-              }
-            }}
-          >
-            <Paperclip size={22} />
-          </IconButton>
-          <span className="toolbar-divider" />
-          <IconButton label={t('editor.exportNote')} onClick={() => setExport(true)}>
             <ArrowDownToLine size={21} />
           </IconButton>
         </div>

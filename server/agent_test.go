@@ -35,13 +35,16 @@ func (c *testClient) agentRequest(key, method, path string, body any) *httptest.
 }
 
 func TestMarkdownRoundTripAndAppendPreservesImages(t *testing.T) {
-	md := "# 今日计划\n\n- [ ] 写文档\n- [x] **发布** `v0.7.0`\n\n> 保持简洁\n\n```go\nfmt.Println(\"ok\")\n```"
+	md := "# 今日计划\n\n- [ ] 写文档\n- [x] **发布** `v0.7.0`\n\n| 药物 | 剂量 |\n| --- | --- |\n| **丙戊酸钠** | `500mg` |\n| 阿立哌唑 | 2.5mg |\n\n> 保持简洁\n\n```go\nfmt.Println(\"ok\")\n```"
 	doc := markdownToDoc(md)
 	out := docToMarkdown(doc)
-	for _, want := range []string{"# 今日计划", "- [ ] 写文档", "- [x] **发布** `v0.7.0`", "> 保持简洁", "```go", `fmt.Println("ok")`} {
+	for _, want := range []string{"# 今日计划", "- [ ] 写文档", "- [x] **发布** `v0.7.0`", "| 药物 | 剂量 |", "| **丙戊酸钠** | `500mg` |", "> 保持简洁", "```go", `fmt.Println("ok")`} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("round-trip missing %q in:\n%s", want, out)
 		}
+	}
+	if plain := docPlainText(doc); !strings.Contains(plain, "丙戊酸钠 | 500mg") {
+		t.Fatalf("table plainText extraction missing cell content: %q", plain)
 	}
 	// Existing image node must survive appendMarkdownToDoc
 	content := doc["content"].([]any)

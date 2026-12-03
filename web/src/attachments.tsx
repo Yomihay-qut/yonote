@@ -92,7 +92,22 @@ export const LocalImage = ImageExtension.extend({
   addNodeView() {
     return ReactNodeViewRenderer(ImageView)
   },
+  parseMarkdown(token, helpers) {
+    const href = String(token.href || '').trim()
+    const match = /^(?:attachments\/|attachment:)([^\s]+)$/.exec(href)
+    if (match) {
+      return helpers.createNode('image', {
+        attachmentId: match[1],
+        alt: token.text || '',
+        src: null,
+      })
+    }
+    return this.parent?.(token, helpers) ?? []
+  },
   renderMarkdown(node, helpers, context) {
+    if (!node.attrs?.attachmentId) {
+      return this.parent?.(node, helpers, context) ?? ''
+    }
     return this.parent?.({
       ...node,
       attrs: { ...node.attrs, alt: node.attrs?.alt || i18n.t('media.imageAlt'), src: 'attachments/' + node.attrs?.attachmentId },

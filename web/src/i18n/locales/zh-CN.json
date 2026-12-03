@@ -211,7 +211,17 @@
     "spacingRelaxed": "舒展",
     "spacingLoose": "宽松",
     "paperLabel": "纸张",
-    "keepOriginalImage": "插入图片时保留原图"
+    "keepOriginalImage": "插入图片时保留原图",
+    "sourceMode": "源码模式 (Ctrl+/)",
+    "previewMode": "返回预览 (Ctrl+/)",
+    "sourceModeHint": "仅查看并切回预览会完整保留字色、高亮等样式；修改源码保存时，图片与附件会保留，非标准 Markdown 样式将简化。",
+    "sourcePlaceholder": "使用 Markdown 编写…",
+    "insertTable": "插入表格",
+    "tableAddRow": "下方加行",
+    "tableDeleteRow": "删行",
+    "tableAddCol": "右侧加列",
+    "tableDeleteCol": "删列",
+    "tableDelete": "删表"
   },
   "todo": {
     "editorAria": "待办编辑器",

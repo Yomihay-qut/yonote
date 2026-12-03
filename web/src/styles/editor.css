@@ -855,6 +855,131 @@
   margin: 0.5em 0 0.16em;
   line-height: 1.4;
 }
+.editor-pane .tiptap h4,
+.tiptap h4 {
+  font-size: 17px;
+  font-weight: 650;
+  margin: 0.45em 0 0.14em;
+  line-height: 1.44;
+}
+.editor-pane .tiptap h5,
+.tiptap h5 {
+  font-size: 15.5px;
+  font-weight: 650;
+  margin: 0.4em 0 0.12em;
+  line-height: 1.46;
+}
+.editor-pane .tiptap h6,
+.tiptap h6 {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 0.35em 0 0.1em;
+  line-height: 1.48;
+}
+.tiptap .tableWrapper {
+  overflow-x: auto;
+  margin: 0.65em 0;
+  -webkit-overflow-scrolling: touch;
+}
+.tiptap table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+  margin: 0;
+  font-size: 0.94em;
+  line-height: 1.55;
+}
+.tiptap th,
+.tiptap td {
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  padding: 7px 11px;
+  text-align: left;
+  vertical-align: top;
+  min-width: 72px;
+  position: relative;
+}
+.tiptap th {
+  font-weight: 650;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.tiptap th > p,
+.tiptap td > p {
+  margin: 0;
+}
+.tiptap .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  pointer-events: none;
+}
+.source-editor-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.source-hint {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.source-editor {
+  width: 100%;
+  min-height: clamp(260px, 52dvh, 560px);
+  border: 0;
+  padding: 0;
+  margin: 0;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--accent);
+  font-family: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', 'Cascadia Code', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace;
+  font-size: 0.92rem;
+  line-height: 1.65;
+  tab-size: 2;
+  outline: none;
+}
+.source-editor::placeholder {
+  color: var(--muted);
+}
+.editor-bottom {
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.table-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  pointer-events: auto;
+  max-width: calc(100vw - 24px);
+  overflow-x: auto;
+}
+.table-bar button {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 5px 9px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.table-bar button:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.table-bar button.text-danger {
+  color: var(--danger, #e5484d);
+}
 .editor-pane .tiptap hr {
   margin: 0.65em 0;
   border: 0;

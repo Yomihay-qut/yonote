@@ -214,7 +214,17 @@
     "spacingRelaxed": "Relaxed",
     "spacingLoose": "Loose",
     "paperLabel": "Paper",
-    "keepOriginalImage": "Keep original image quality"
+    "keepOriginalImage": "Keep original image quality",
+    "sourceMode": "Source mode (Ctrl+/)",
+    "previewMode": "Preview mode (Ctrl+/)",
+    "sourceModeHint": "Viewing without edits preserves all rich styles on return; saving source edits keeps images and attachments while simplifying non-Markdown styles.",
+    "sourcePlaceholder": "Write in Markdown…",
+    "insertTable": "Insert table",
+    "tableAddRow": "+ Row",
+    "tableDeleteRow": "- Row",
+    "tableAddCol": "+ Col",
+    "tableDeleteCol": "- Col",
+    "tableDelete": "Delete table"
   },
   "todo": {
     "editorAria": "Task editor",

@@ -211,7 +211,17 @@
     "spacingRelaxed": "여유",
     "spacingLoose": "넓게",
     "paperLabel": "배경지",
-    "keepOriginalImage": "이미지 삽입 시 원본 화질 유지"
+    "keepOriginalImage": "이미지 삽입 시 원본 화질 유지",
+    "sourceMode": "소스 모드 (Ctrl+/)",
+    "previewMode": "미리보기로 돌아가기 (Ctrl+/)",
+    "sourceModeHint": "수정 없이 미리보기로 돌아가면 글자 색·강조 등 서식이 그대로 유지됩니다. 소스를 수정해 저장하면 이미지와 첨부 파일은 유지되고 비표준 Markdown 서식은 단순화됩니다.",
+    "sourcePlaceholder": "Markdown으로 작성…",
+    "insertTable": "표 삽입",
+    "tableAddRow": "행 추가",
+    "tableDeleteRow": "행 삭제",
+    "tableAddCol": "열 추가",
+    "tableDeleteCol": "열 삭제",
+    "tableDelete": "표 삭제"
   },
   "todo": {
     "editorAria": "할 일 편집기",

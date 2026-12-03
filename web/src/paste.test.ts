@@ -214,14 +214,15 @@ describe('editor clipboard hooks', () => {
     expect(editor.getHTML()).toBe('<p><strong>正文</strong></p>')
   })
 
-  it.each([['界'.repeat(2001)], [Array(31).fill('行').join('\n')]])('skips paste rules at either large threshold', (body) => {
+  it.each([['界'.repeat(2001)], [Array(31).fill('行').join('\n')]])('uses fast path and parses Markdown at either large threshold', (body) => {
     mount()
     let meta
     editor.on('transaction', ({ transaction }) => {
       if (transaction.getMeta('paste')) meta = [transaction.getMeta('preventAutolink'), transaction.getMeta('uiEvent')]
     })
-    paste('**原样**' + body)
-    expect(editor.getText({ blockSeparator: '\n' })).toBe('**原样**' + body)
+    paste('**重点**' + body)
+    expect(editor.getHTML()).toContain('<strong>重点</strong>')
+    expect(editor.getText({ blockSeparator: '\n' })).toBe('重点' + body)
     expect(meta).toEqual([true, undefined])
   })
 })

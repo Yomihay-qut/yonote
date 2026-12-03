@@ -211,7 +211,17 @@
     "spacingRelaxed": "やや広い",
     "spacingLoose": "広い",
     "paperLabel": "用紙",
-    "keepOriginalImage": "画像を元の画質で挿入"
+    "keepOriginalImage": "画像を元の画質で挿入",
+    "sourceMode": "ソースモード (Ctrl+/)",
+    "previewMode": "プレビューに戻る (Ctrl+/)",
+    "sourceModeHint": "閲覧のみでプレビューに戻ると文字色やハイライトは完全に保持されます。ソースを編集して保存すると画像・添付は維持され、Markdown 外の装飾は簡略化されます。",
+    "sourcePlaceholder": "Markdown で入力…",
+    "insertTable": "表を挿入",
+    "tableAddRow": "行を追加",
+    "tableDeleteRow": "行を削除",
+    "tableAddCol": "列を追加",
+    "tableDeleteCol": "列を削除",
+    "tableDelete": "表を削除"
   },
   "todo": {
     "editorAria": "タスクエディター",

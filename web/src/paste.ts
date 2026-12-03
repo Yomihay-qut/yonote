@@ -2,6 +2,7 @@ import { Extension } from '@tiptap/core'
 import { Plugin } from '@tiptap/pm/state'
 import { DOMParser as ProseMirrorDOMParser, Fragment, Slice, type Mark, type ParseOptions, type Node as ProseMirrorNode, type Schema } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
+import { looksLikeMarkdown, parseMarkdownToSlice, serializeSliceToMarkdown } from './markdown'
 
 export const LARGE_PASTE_CHARS = 2000
 export const LARGE_PASTE_BLOCKS = 30
@@ -36,6 +37,12 @@ const BLOCK_TAGS = new Set([
 ])
 const PRUNABLE_EMPTY_BLOCK_TAGS = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE'])
 const VOID_MEDIA_SELECTOR = 'img,hr,input,svg,video,audio,[data-attachment]'
+const SEMANTIC_HTML_RE = /<(?:h[1-6]|ul|ol|li|table|thead|tbody|tr|th|td|blockquote|strong|b|em|i|u|s|del|mark|a|img|hr)\b/i
+
+export function isPlainWrapperHTML(html: string): boolean {
+  const stripped = preStripPastedHTML(html)
+  return !SEMANTIC_HTML_RE.test(stripped)
+}
 
 export function isBlankText(s: string): boolean {
   return BLANK_RE.test(s)
@@ -250,6 +257,29 @@ function cleanBlockFragment(fragment: Fragment, schema: Schema): ProseMirrorNode
       }
       return
     }
+    if (name === 'table') {
+      const rows: ProseMirrorNode[] = []
+      child.content.forEach((row) => {
+        const cells: ProseMirrorNode[] = []
+        row.content.forEach((cell) => {
+          const inner = cleanBlockFragment(cell.content, schema)
+          cells.push(
+            cell.type.create(
+              cell.attrs,
+              Fragment.from(inner.length > 0 ? inner : [schema.node('paragraph')]),
+              cell.marks,
+            ),
+          )
+        })
+        if (cells.length > 0) {
+          rows.push(row.type.create(row.attrs, Fragment.from(cells), row.marks))
+        }
+      })
+      if (rows.length > 0) {
+        out.push(child.type.create(child.attrs, Fragment.from(rows), child.marks))
+      }
+      return
+    }
     out.push(child)
   })
   flushInline()
@@ -283,6 +313,9 @@ export function measureSlice(slice: Slice): { chars: number; blocks: number } {
     if (node.isTextblock) {
       blocks++
       chars += node.textContent.length
+      node.forEach((child) => {
+        if (child.type.name === 'hardBreak') blocks++
+      })
       return false
     }
     if (node.isText) {
@@ -327,7 +360,19 @@ function clipboardPlugin(schema: Schema, getScroller: () => HTMLElement | null) 
   return new Plugin({
     props: {
       clipboardParser: new ExternalHTMLParser(schema, ProseMirrorDOMParser.fromSchema(schema).rules),
-      clipboardTextParser(text, context, _plain, view) {
+      clipboardTextSerializer(slice) {
+        return serializeSliceToMarkdown(slice)
+      },
+      clipboardTextParser(text, context, plain, view) {
+        const inCode = !!view.state.selection.$from.parent.type.spec.code
+        if (inCode) {
+          const normalized = text.replace(/\r\n?/g, '\n')
+          return normalized ? new Slice(Fragment.from(schema.text(normalized)), 0, 0) : Slice.empty
+        }
+        if (!plain && looksLikeMarkdown(text)) {
+          const mdSlice = parseMarkdownToSlice(schema, text)
+          if (mdSlice.content.size > 0) return mdSlice
+        }
         return plainTextToSlice(schema, text, view.state.storedMarks || context.marks())
       },
       transformPastedHTML(html) {
@@ -337,10 +382,14 @@ function clipboardPlugin(schema: Schema, getScroller: () => HTMLElement | null) 
         paste(view, event) {
           const data = event.clipboardData
           const html = data?.getData('text/html')
-          if (!html || html.length <= MAX_RICH_HTML_BYTES || html.includes('data-pm-slice')) return false
+          if (!html || html.includes('data-pm-slice')) return false
           const text = data?.getData('text/plain') || data?.getData('Text')
           if (!text) return false
-          // Skip constructing an oversized DOM. pasteText runs the standard parser and handlePaste hooks.
+          const inCode = !!view.state.selection.$from.parent.type.spec.code
+          const oversized = html.length > MAX_RICH_HTML_BYTES
+          const wrappedMarkdown = !inCode && isPlainWrapperHTML(html) && looksLikeMarkdown(text)
+          if (!oversized && !wrappedMarkdown) return false
+          // Skip oversized DOMs or plain HTML wrappers around Markdown source so clipboardTextParser handles it cleanly.
           event.preventDefault()
           return view.pasteText(text, event)
         },

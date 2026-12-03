@@ -4,6 +4,7 @@ import TextAlign from '@tiptap/extension-text-align'
 import Highlight from '@tiptap/extension-highlight'
 import TaskList from '@tiptap/extension-task-list'
 import TaskItem from '@tiptap/extension-task-item'
+import { TableKit } from '@tiptap/extension-table'
 import Placeholder from '@tiptap/extension-placeholder'
 import { Extension } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
@@ -207,7 +208,7 @@ const InactiveSelectionExtension = Extension.create({
 })
 
 export const editorExtensions = [
-  StarterKit.configure({ heading: { levels: [1, 2, 3] }, link: { openOnClick: false } }),
+  StarterKit.configure({ heading: { levels: [1, 2, 3, 4, 5, 6] }, link: { openOnClick: false } }),
   SemanticTextStyle,
   SemanticColor,
   FontSize,
@@ -215,6 +216,7 @@ export const editorExtensions = [
   SemanticHighlight.configure({ multicolor: true }),
   TaskList,
   TaskItem.configure({ nested: true }),
+  TableKit.configure({ table: { resizable: false, renderWrapper: true } }),
   LocalImage,
   FileAttachment,
   Placeholder.configure({ placeholder: () => i18n.t('editor.bodyPlaceholder') }),
