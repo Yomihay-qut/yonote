@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useEditor, EditorContent } from '@tiptap/react'
 import { StickyNote, NotebookPen } from 'lucide-react'
@@ -6,29 +6,31 @@ import { currentLocale, translateServerError } from './i18n'
 import { editorExtensions } from './editor-extensions'
 import { AttachmentContext } from './media'
 import { normalizePaperToken } from './palette'
-import { NoteDB, emptyDoc } from './store'
+import { emptyDoc } from './store'
 import { Empty } from './ui'
 import type { RecordData } from './types'
 export default function PublicNote({ token }: { token: string }) {
   const { t } = useTranslation()
   const [record, setRecord] = useState<RecordData | null>(null),
     [error, setError] = useState('')
-  const db = useMemo(() => new NoteDB('yonote:public'), [])
   const editor = useEditor({ extensions: editorExtensions, editable: false, content: emptyDoc }, [])
   useEffect(() => {
-    fetch('/api/public/' + token)
+    if (!editor) return
+    const request = new AbortController()
+    fetch('/api/public/' + token, { signal: request.signal })
       .then(async (r) => {
         const v = await r.json()
         if (!r.ok) throw Error(translateServerError(v.error))
+        if (request.signal.aborted) return
+        editor.commands.setContent(v.value.content || emptyDoc, { emitUpdate: false })
         setRecord(v)
-        editor?.commands.setContent(v.value.content || emptyDoc, { emitUpdate: false })
       })
-      .catch((e) => setError(translateServerError(e.message)))
-    return () => db.close()
+      .catch((e) => { if (!request.signal.aborted) setError(translateServerError(e.message)) })
+    return () => request.abort()
   }, [token, editor])
   const paper = normalizePaperToken(record?.value.bgColor)
   return (
-    <AttachmentContext.Provider value={{ db, session: null, publicToken: token }}>
+    <AttachmentContext.Provider value={{ publicToken: token }}>
       <div className="public-page-shell" data-paper={paper || undefined}>
         <div className="public-page">
           <header>

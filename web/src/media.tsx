@@ -3,11 +3,11 @@ import { v7 as uuid } from 'uuid'
 import i18n from './i18n'
 import type { Attachment, Session } from './types'
 import type { NoteDB } from './store'
-export const AttachmentContext = createContext<{
-  db: NoteDB
-  session: Session | null
-  publicToken?: string
-} | null>(null)
+type AttachmentSource =
+  | { db: NoteDB; session: Session | null; publicToken?: never }
+  | { publicToken: string; db?: never; session?: never }
+
+export const AttachmentContext = createContext<AttachmentSource | null>(null)
 export function useAttachment(id: string | undefined, thumbnail = false, enabled = true) {
   const ctx = useContext(AttachmentContext)
   const [state, set] = useState<{ url?: string; error?: string }>({})
@@ -19,7 +19,8 @@ export function useAttachment(id: string | undefined, thumbnail = false, enabled
     const controller = new AbortController()
     void (async () => {
       try {
-        let file = await ctx.db.attachments.get(id)
+        const db = ctx.db
+        const file = await db?.attachments.get(id)
         let blob = thumbnail ? file?.thumbnail || file?.blob : file?.blob
         if (!blob) {
           if (!ctx.session && !ctx.publicToken) throw Error(i18n.t('media.connectToDownload'))
@@ -33,10 +34,10 @@ export function useAttachment(id: string | undefined, thumbnail = false, enabled
           })
           if (!res.ok) throw Error(i18n.t('media.retryAttachment'))
           blob = await res.blob()
-          if (ctx.session) {
-            if (file) await ctx.db.attachments.update(id, { blob })
+          if (db && ctx.session) {
+            if (file) await db.attachments.update(id, { blob })
             else
-              await ctx.db.attachments.put({
+              await db.attachments.put({
                 id,
                 noteId: '',
                 name: i18n.t('media.attachment'),
@@ -51,7 +52,7 @@ export function useAttachment(id: string | undefined, thumbnail = false, enabled
           const small = await makeThumbnail(blob)
           if (small) {
             blob = small
-            if (ctx.session || file) await ctx.db.attachments.update(id, { thumbnail: small })
+            if (db && (ctx.session || file)) await db.attachments.update(id, { thumbnail: small })
           }
         }
         if (live) {

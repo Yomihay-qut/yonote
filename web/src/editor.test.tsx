@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { NoteEditor } from './editor'
+import PublicNote from './PublicNote'
 import { emptyDoc, NoteDB, save } from './store'
 
 it('saves photos in order and removes only the selected image with Backspace', async () => {
@@ -69,6 +70,38 @@ it('saves photos in order and removes only the selected image with Backspace', a
     await act(async () => root.unmount())
     container.remove()
     await db.delete()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('loads sized images through the public attachment route', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const fetch = vi.fn(async (url: string) => {
+    if (url === '/api/public/example/attachments/photo') {
+      return new Response(new Blob(['photo'], { type: 'image/png' }))
+    }
+    expect(url).toBe('/api/public/example')
+    return Response.json({
+      updatedAt: '2026-12-05T00:00:00Z',
+      value: {
+        content: { type: 'doc', content: [{ type: 'image', attrs: { attachmentId: 'photo', width: 200 } }] },
+      },
+    })
+  })
+  vi.stubGlobal('fetch', fetch)
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<PublicNote token="example" />))
+    await vi.waitFor(() => {
+      expect(container.querySelector('.note-image img')?.getAttribute('width')).toBe('200')
+      expect(container.querySelector('.note-image-controls')).toBeNull()
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
     vi.unstubAllGlobals()
   }
 })

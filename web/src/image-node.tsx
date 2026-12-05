@@ -66,7 +66,7 @@ function ImageView({ node, selected, editor, getPos, updateAttributes }: NodeVie
   }
 
   return (
-    <NodeViewWrapper className={`note-image${selected ? ' selected' : ''}`} contentEditable={false}>
+    <NodeViewWrapper className={`note-image${editable && selected ? ' selected' : ''}`} contentEditable={false}>
       <div ref={block}>
         {url ? (
           <div className="note-image-frame">

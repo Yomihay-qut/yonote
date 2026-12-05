@@ -2,6 +2,11 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.2.3] - 2026-12-05
+
+### Fixed
+- 只读分享页直接通过分享链接读取图片，并按笔记中保存的尺寸显示。
+
 ## [v1.2.2] - 2026-12-05
 
 ### Added
