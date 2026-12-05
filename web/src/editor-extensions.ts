@@ -11,7 +11,8 @@ import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { Plugin, PluginKey, NodeSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import i18n from './i18n'
-import { LocalImage, FileAttachment } from './attachments'
+import { FileAttachment } from './attachments'
+import { LocalImage } from './image-node'
 import { normalizeHighlightToken, normalizeInkToken } from './palette'
 
 type SearchHit = { from: number; to: number }

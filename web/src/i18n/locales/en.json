@@ -285,6 +285,7 @@
     "imageAlt": "Image",
     "imageFileDefault": "image.png",
     "viewImage": "View image",
+    "resizeImage": "Resize image",
     "loadingImage": "Loading image",
     "attachment": "Attachment",
     "downloadAria": "Download {{name}}",

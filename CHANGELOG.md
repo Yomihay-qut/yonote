@@ -2,6 +2,15 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.2.2] - 2026-12-05
+
+### Added
+- 选中正文中的图片后，可以拖动右下角等比例调整大小。尺寸随笔记保存，也会随源码模式保留。
+
+### Fixed
+- 单击图片即可选中，Backspace 和 Delete 使用正文原有的删除与撤销流程。
+- 图片预览独立于正文编辑区域，支持右上角关闭、Esc 和 X 键。
+
 ## [v1.2.1] - 2026-12-05
 
 ### Fixed

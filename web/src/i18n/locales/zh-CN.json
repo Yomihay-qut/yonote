@@ -282,6 +282,7 @@
     "imageAlt": "图片",
     "imageFileDefault": "图片.png",
     "viewImage": "查看图片",
+    "resizeImage": "调整图片大小",
     "loadingImage": "正在读取图片",
     "attachment": "附件",
     "downloadAria": "下载 {{name}}",

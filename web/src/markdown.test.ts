@@ -109,6 +109,20 @@ describe('Typora-style Markdown clipboard, tables, and source round-trip', () =>
     ).toBe(true)
   })
 
+  it('preserves individually resized copies of the same image in Markdown', () => {
+    const doc = {
+      type: 'doc',
+      content: [240, 360].map((width) => ({
+        type: 'image',
+        attrs: { attachmentId: 'img-42', alt: '报告 "A" & "B"', width },
+      })),
+    }
+    const markdown = serializeDocToMarkdown(doc)
+    expect(looksLikeMarkdown(markdown)).toBe(true)
+    expect(parseMarkdownToDocJSON(markdown).content).toMatchObject(doc.content)
+    expect(parseMarkdownToSlice(schema, markdown).content.child(1).attrs.width).toBe(360)
+  })
+
   it('copies selection as clean Markdown via clipboardTextSerializer and pastes Markdown as rich nodes', () => {
     const editor = new Editor({
       extensions: [...editorExtensions, noteClipboard(() => null)],

@@ -282,6 +282,7 @@
     "imageAlt": "이미지",
     "imageFileDefault": "image.png",
     "viewImage": "이미지 보기",
+    "resizeImage": "이미지 크기 조절",
     "loadingImage": "이미지 불러오는 중",
     "attachment": "첨부 파일",
     "downloadAria": "{{name}} 다운로드",

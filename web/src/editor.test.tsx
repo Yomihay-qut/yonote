@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest'
 import { NoteEditor } from './editor'
 import { emptyDoc, NoteDB, save } from './store'
 
-it('saves seven selected photos in the note in file order', async () => {
+it('saves photos in order and removes only the selected image with Backspace', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const db = new NoteDB('editor-' + crypto.randomUUID())
   const container = document.createElement('div')
@@ -52,6 +52,18 @@ it('saves seven selected photos in the note in file order', async () => {
     })
 
     expect(await db.attachments.count()).toBe(7)
+
+    const body = container.querySelector<HTMLElement>('.tiptap')!
+    const thirdImage = body.querySelectorAll<HTMLElement>('.note-image .attachment-loading')[2]
+    await act(async () => {
+      thirdImage.click()
+      body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }))
+      await vi.waitFor(async () => {
+        const saved = await db.records.get(record.id)
+        const images = saved?.value.content?.content?.filter((node) => node.type === 'image') ?? []
+        expect(images.map((node) => node.attrs?.alt)).toEqual(files.filter((file) => file !== files[2]).map((file) => file.name))
+      })
+    })
     expect(notify).not.toHaveBeenCalled()
   } finally {
     await act(async () => root.unmount())

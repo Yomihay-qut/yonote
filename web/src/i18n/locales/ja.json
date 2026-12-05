@@ -282,6 +282,7 @@
     "imageAlt": "画像",
     "imageFileDefault": "image.png",
     "viewImage": "画像を表示",
+    "resizeImage": "画像のサイズを変更",
     "loadingImage": "画像を読み込み中",
     "attachment": "添付ファイル",
     "downloadAria": "{{name}} をダウンロード",

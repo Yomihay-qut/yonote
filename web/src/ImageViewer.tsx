@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Download, Maximize, Minus, Plus } from 'lucide-react'
 import { clamp, mix, Spring } from './motion'
@@ -89,8 +90,8 @@ export function ImageViewer({
     pointers.current.delete(pointer)
   }
   const { t } = useTranslation()
-  return (
-    <Modal title={t('viewer.title')} onClose={onClose} className="image-viewer" wide>
+  return createPortal(
+    <Modal title={t('viewer.title')} onClose={onClose} dismissKey="x" className="image-viewer" wide>
       <div
         ref={stage}
         className="image-stage"
@@ -175,6 +176,7 @@ export function ImageViewer({
         </IconButton>
       </div>
       {error && <p className="form-error">{error}</p>}
-    </Modal>
+    </Modal>,
+    document.body,
   )
 }

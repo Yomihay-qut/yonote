@@ -125,8 +125,7 @@ async function extractCleanBody(surface: HTMLElement): Promise<HTMLElement> {
   body.querySelectorAll('.note-image.selected, .file-attachment.selected').forEach((el) => {
     el.classList.remove('selected')
   })
-  // Hide non-printable download buttons inside attachment cards.
-  body.querySelectorAll('.file-attachment a').forEach((el) => el.remove())
+  body.querySelectorAll('.file-attachment a, .note-image-controls').forEach((el) => el.remove())
 
   // Inline local blob: images as data URLs so isolated print WebViews (Android PrintManager)
   // and offscreen PNG renders never suffer from broken blob URLs or lazy loading.

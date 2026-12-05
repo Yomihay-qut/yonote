@@ -122,6 +122,7 @@ export function Modal({
   wide = false,
   className = '',
   layoutKey,
+  dismissKey,
 }: {
   ref?: Ref<ModalHandle>
   title: string
@@ -130,6 +131,7 @@ export function Modal({
   wide?: boolean
   className?: string
   layoutKey?: string
+  dismissKey?: string
 }) {
   const { t } = useTranslation()
   const stage = useRef<HTMLDialogElement>(null)
@@ -440,6 +442,12 @@ export function Modal({
       ref={stage}
       className="modal-stage"
       aria-label={title}
+      onKeyDown={dismissKey ? (event) => {
+        if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.key.toLowerCase() !== dismissKey) return
+        event.preventDefault()
+        event.stopPropagation()
+        dismiss()
+      } : undefined}
       onCancel={(e) => {
         e.stopPropagation()
         e.preventDefault()
