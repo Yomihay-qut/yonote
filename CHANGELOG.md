@@ -2,6 +2,11 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.2.4] - 2026-12-05
+
+### Fixed
+- 图片预览支持点击照片外的留白关闭。图片上的拖动、双击和双指缩放照常可用。
+
 ## [v1.2.3] - 2026-12-05
 
 ### Fixed

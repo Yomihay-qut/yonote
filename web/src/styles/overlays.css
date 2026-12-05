@@ -285,6 +285,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  pointer-events: none;
 }
 .image-viewer .modal-heading {
   padding: 20px 24px;
@@ -293,6 +294,9 @@
   z-index: 2;
   color: #eee;
 }
+.image-viewer .modal-heading .icon-button,
+.image-viewer .viewer-toolbar,
+.image-stage img { pointer-events: auto; }
 .image-viewer .modal-heading .icon-button {
   color: #ddd;
   background: #ffffff13;
@@ -316,7 +320,6 @@
   will-change: transform;
   grid-area: 1/1;
   min-height: 0;
-  pointer-events: none;
 }
 .viewer-toolbar {
   margin: 20px auto calc(20px + env(safe-area-inset-bottom));
