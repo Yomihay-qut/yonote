@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core'
-import { useEditor, EditorContent, useEditorState, type Editor } from '@tiptap/react'
+import { useEditor, EditorContent, useEditorState, type Editor, type JSONContent } from '@tiptap/react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import i18n from './i18n'
@@ -377,25 +377,24 @@ export function NoteEditor({
     revealMatch(editor, scrollRef.current)
   }
   async function insertFiles(files: File[]) {
+    if (!editor || editor.isDestroyed) return
+    const nodes: JSONContent[] = []
     try {
       for (const file of files) {
         const a = await addFile(db, record.id, file, original)
-        if (a.mime.startsWith('image/') && a.mime !== 'image/svg+xml')
-          editor
-            ?.chain()
-            .focus()
-            .insertContent({ type: 'image', attrs: { attachmentId: a.id, alt: a.name } })
-            .run()
-        else
-          editor
-            ?.chain()
-            .focus()
-            .insertContent({
-              type: 'attachment',
-              attrs: { attachmentId: a.id, name: a.name, size: a.size },
-            })
-            .run()
+        nodes.push(
+          a.mime.startsWith('image/') && a.mime !== 'image/svg+xml'
+            ? { type: 'image', attrs: { attachmentId: a.id, alt: a.name } }
+            : { type: 'attachment', attrs: { attachmentId: a.id, name: a.name, size: a.size } },
+        )
       }
+    } catch (e) {
+      notify((e as Error).message)
+    }
+    if (!nodes.length || editor.isDestroyed) return
+    try {
+      // Inserting a block can select it, so replace the selection only once for the whole batch.
+      editor.chain().focus().insertContent(nodes).run()
       await writer.flush()
     } catch (e) {
       notify((e as Error).message)

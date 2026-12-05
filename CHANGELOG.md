@@ -2,6 +2,11 @@
 
 All notable changes to Yonote will be documented in this file.
 
+## [v1.2.1] - 2026-12-05
+
+### Fixed
+- 批量插入图片或文件时，按选择顺序保留整批附件，修复正文只留下最后一张图片的问题。
+
 ## [v1.2.0] - 2026-12-03
 
 全面升级为 Typora 风格 Markdown 编辑体验：实现双向无损 Markdown 复制/粘贴、原生 GFM 表格编辑与前后端互通、以及 `Ctrl+/` 源码模式即时切换，彻底消除粘贴变纯文本与多余空行问题。

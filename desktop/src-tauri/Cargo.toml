@@ -1,6 +1,6 @@
 [package]
 name = "yonote-desktop"
-version = "1.2.0"
+version = "1.2.1"
 description = "Yonote desktop client"
 edition = "2021"
 
