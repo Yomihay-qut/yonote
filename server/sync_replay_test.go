@@ -26,7 +26,10 @@ func TestCompactReplayPreservesMergedBody(t *testing.T) {
 		return richNote("replay-note", "test", []any{paraBlock(first), paraBlock("middle"), paraBlock(last)})
 	}
 	base := c.push(doc("one", "three"), 0).Record.Version
-	c.push(doc("desktop", "three"), base)
+	desktop := doc("desktop", "three")
+	desktop.Value["bgColor"] = "sage"
+	desktop.Value["sort"] = 8
+	c.push(desktop, base)
 	op := mutation{OpID: randomID(), Base: base, Record: doc("one", "phone")}
 	lost := c.compactPush(base, op).Receipts[0]
 	if !lost.ServerMerged || lost.Record == nil || lost.Conflict != nil || lost.Record.Value["plainText"] != "desktop\nmiddle\nphone" {
@@ -35,6 +38,9 @@ func TestCompactReplayPreservesMergedBody(t *testing.T) {
 	retry := c.compactPush(base, op).Receipts[0]
 	if !retry.ServerMerged || retry.Record == nil || !jsonEqual(retry.Record, lost.Record) || retry.Version != lost.Version {
 		t.Fatal("retry must return exactly the merged document and version")
+	}
+	if retry.Record.Value["bgColor"] != "sage" || retry.Record.Value["sort"] != float64(8) {
+		t.Fatal("note color or sort position was lost during merge")
 	}
 	// The next phone edit uses the document received in the retry.
 	edited := *retry.Record

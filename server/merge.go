@@ -37,11 +37,8 @@ func findNoteHistorySnapshot(tx *sql.Tx, uid, noteID string, version int64) (rec
 		}
 		return rec, true
 	}
-	if err != nil {
-		return record{}, false
-	}
 	var rec record
-	if json.Unmarshal([]byte(raw), &rec) != nil || rec.Value == nil {
+	if json.Unmarshal([]byte(raw), &rec) != nil || rec.ID != noteID || rec.Value == nil {
 		return record{}, false
 	}
 	return rec, true
@@ -123,7 +120,7 @@ func tryThreeWayMergeNote(base, serverRec, clientRec record) (record, bool) {
 	}
 
 	mergedValue := cloneValue(clientRec.Value)
-	for _, field := range []string{"title", "folderId", "pinned", "starred", "paper"} {
+	for _, field := range []string{"title", "folderId", "pinned", "starred", "paper", "bgColor", "sort"} {
 		val, ok := mergeScalar(base.Value[field], serverRec.Value[field], clientRec.Value[field])
 		if !ok {
 			return record{}, false
