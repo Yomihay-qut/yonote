@@ -4,11 +4,12 @@ import TextAlign from '@tiptap/extension-text-align'
 import Highlight from '@tiptap/extension-highlight'
 import TaskList from '@tiptap/extension-task-list'
 import TaskItem from '@tiptap/extension-task-item'
-import { TableKit } from '@tiptap/extension-table'
+import { Table, TableKit } from '@tiptap/extension-table'
+import { tableEditingKey } from '@tiptap/pm/tables'
 import Placeholder from '@tiptap/extension-placeholder'
-import { Extension } from '@tiptap/core'
+import { Extension, markInputRule, type InputRule } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { Plugin, PluginKey, NodeSelection } from '@tiptap/pm/state'
+import { Plugin, PluginKey, NodeSelection, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import i18n from './i18n'
 import { FileAttachment } from './attachments'
@@ -208,6 +209,46 @@ const InactiveSelectionExtension = Extension.create({
   },
 })
 
+const CJK_BOLD_INPUT_RE =
+  /(?<=^|[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2014\u2018-\u201D\u2026\u3000-\u303F\uFE10-\uFE6B\uFF01-\uFF65])(\*\*(?!\s+\*\*)((?:[^*]+))\*\*(?!\s+\*\*))$/u
+const CJK_STRIKE_INPUT_RE =
+  /(?<=^|[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2014\u2018-\u201D\u2026\u3000-\u303F\uFE10-\uFE6B\uFF01-\uFF65])(~~(?!\s+~~)((?:[^~]+))~~(?!\s+~~))$/u
+
+const CJKInlineInputRules = Extension.create({
+  name: 'cjkInlineInputRules',
+  addInputRules() {
+    const rules: InputRule[] = []
+    if (this.editor.schema.marks.bold) {
+      rules.push(markInputRule({ find: CJK_BOLD_INPUT_RE, type: this.editor.schema.marks.bold }))
+    }
+    if (this.editor.schema.marks.strike) {
+      rules.push(markInputRule({ find: CJK_STRIKE_INPUT_RE, type: this.editor.schema.marks.strike }))
+    }
+    return rules
+  },
+})
+
+// prosemirror-tables truncates ranges ending at offset 0 across a cell boundary.
+// Native handles pass through that position repeatedly. Keep text-only gestures
+// intact, while still running the table repair plugin for all document edits.
+const NoteTable = Table.extend({
+  addProseMirrorPlugins() {
+    return (this.parent?.() ?? []).map((plugin) => {
+      const append = plugin.spec.appendTransaction
+      if (plugin.spec.key !== tableEditingKey || !append) return plugin
+      return new Plugin({
+        ...plugin.spec,
+        appendTransaction(transactions, before, after) {
+          const sel = after.selection
+          if (sel instanceof TextSelection && !sel.empty && !sel.$from.sameParent(sel.$to) &&
+              transactions.every((tr) => !tr.docChanged) && matchMedia('(pointer: coarse)').matches) return null
+          return append.call(this, transactions, before, after)
+        },
+      })
+    })
+  },
+})
+
 export const editorExtensions = [
   StarterKit.configure({ heading: { levels: [1, 2, 3, 4, 5, 6] }, link: { openOnClick: false } }),
   SemanticTextStyle,
@@ -217,10 +258,12 @@ export const editorExtensions = [
   SemanticHighlight.configure({ multicolor: true }),
   TaskList,
   TaskItem.configure({ nested: true }),
-  TableKit.configure({ table: { resizable: false, renderWrapper: true } }),
+  NoteTable.configure({ resizable: false, renderWrapper: true }),
+  TableKit.configure({ table: false }),
   LocalImage,
   FileAttachment,
   Placeholder.configure({ placeholder: () => i18n.t('editor.bodyPlaceholder') }),
   SearchExtension,
   InactiveSelectionExtension,
+  CJKInlineInputRules,
 ]

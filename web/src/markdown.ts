@@ -5,6 +5,13 @@ import { editorExtensions } from './editor-extensions'
 
 let cachedManager: MarkdownManager | null = null
 
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+// Single-BMP-code-unit East Asian fullwidth/typographic punctuation (excludes U+FF0A fullwidth asterisk).
+// Replacing 1-for-1 with 'a' in Marked's emStrongMask preserves exact string offsets while allowing
+// patterns like `**5.信息：**内容` and `**（重点）**中文` to close/open cleanly under CommonMark rules.
+const CJK_PUNCT_MASK_RE =
+  /[\u2014\u2018\u2019\u201C\u201D\u2026\u3001-\u301F\uFE10-\uFE1F\uFE30-\uFE6B\uFF01-\uFF09\uFF0B-\uFF65]/g
+
 export function getMarkdownManager(): MarkdownManager {
   if (!cachedManager) {
     cachedManager = new MarkdownManager({
@@ -12,6 +19,30 @@ export function getMarkdownManager(): MarkdownManager {
       markedOptions: {
         gfm: true,
         breaks: true,
+      },
+    })
+    const markedInst = cachedManager.instance
+    const origEmStrong = markedInst.Tokenizer.prototype.emStrong
+    const origDel = markedInst.Tokenizer.prototype.del
+    markedInst.use({
+      hooks: {
+        emStrongMask(src: string) {
+          return src.replace(CJK_PUNCT_MASK_RE, 'a')
+        },
+      },
+      tokenizer: {
+        emStrong(src: string, maskedSrc: string, prevChar = '') {
+          if (src[0] === '*' && prevChar && CJK_CHAR_RE.test(prevChar)) {
+            return origEmStrong.call(this, src, maskedSrc, '') || false
+          }
+          return false
+        },
+        del(src: string, maskedSrc: string, prevChar = '') {
+          if (prevChar && CJK_CHAR_RE.test(prevChar)) {
+            return origDel.call(this, src, maskedSrc, '') || false
+          }
+          return false
+        },
       },
     })
   }

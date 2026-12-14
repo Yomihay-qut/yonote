@@ -161,4 +161,34 @@ describe('Typora-style Markdown clipboard, tables, and source round-trip', () =>
     const back = serializeDocToMarkdown(doc)
     expect(back).toBe(src)
   })
+
+  it('parses CJK bold and strikethrough adjacent to punctuation or CJK characters without false positives', () => {
+    const cases = [
+      '**5.xxxx：**xxxx',
+      '**1.信息：**孙硕 **2.年龄：**21岁',
+      '中文**（重点）**说明',
+      '中文**“重点”**说明',
+      '中文~~（删除）~~说明',
+    ]
+    for (const src of cases) {
+      const doc = parseMarkdownToDocJSON(src)
+      const nodes = doc.content?.[0].content || []
+      const hasMark = nodes.some((n) => n.marks?.some((m) => m.type === 'bold' || m.type === 'strike'))
+      expect(hasMark, src).toBe(true)
+      expect(serializeDocToMarkdown(doc)).toBe(src)
+    }
+
+    // Inline code, escaped asterisks, math expressions, and snake_case words must remain untouched.
+    const untouched = [
+      '`code **5.xxxx：**xxxx`',
+      '\\*\\*5.xxxx：\\*\\*xxxx',
+      '2 * 3 * 4',
+      '中文_not_italic_中文',
+    ]
+    for (const src of untouched) {
+      const doc = parseMarkdownToDocJSON(src)
+      const nodes = doc.content?.[0].content || []
+      expect(nodes.some((n) => n.marks?.some((m) => m.type === 'bold' || m.type === 'italic'))).toBe(false)
+    }
+  })
 })

@@ -39,6 +39,9 @@ export function useChromeSelectionGuard() {
     const clearStray = (event: PointerEvent) => {
       if (allowsTextSelection(event.target)) return
       const selection = window.getSelection()
+      // Touch handles can land in the gutter just outside contenteditable.
+      if (event.pointerType === 'touch' && event.target instanceof Element &&
+          event.target.closest('.editor-scroll')?.contains(selection?.anchorNode ?? null)) return
       if (selection && !selection.isCollapsed) selection.removeAllRanges()
     }
     document.addEventListener('selectstart', prevent, true)

@@ -59,9 +59,11 @@
 .editor-scroll {
   overflow: auto;
   flex: 1;
+  min-height: 0;
   scrollbar-width: thin;
   overscroll-behavior: contain;
   scroll-padding-top: 15px;
+  scroll-padding-bottom: 24px;
 }
 .note-paper {
   padding: 50px 9% 30px;
@@ -206,14 +208,25 @@
 :root[data-theme='light'] .tiptap .editor-inactive-selection { background: rgba(37, 99, 235, 0.24); }
 .export-paper .editor-inactive-selection { background: transparent !important; }
 .editor-bottom {
-  position: absolute;
-  bottom: 28px;
-  left: 0;
-  right: 0;
+  position: relative;
+  flex-shrink: 0;
   display: flex;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
+  gap: 8px;
+  padding: 8px 16px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid color-mix(in srgb, var(--text) 7%, transparent);
+  z-index: 3;
+  pointer-events: auto;
+  transition: border-color 150ms ease;
+}
+.editor-bottom[hidden] {
+  display: none !important;
+}
+.style-dock-active .editor-bottom {
+  border-top-color: transparent;
   pointer-events: none;
-  z-index: 2;
 }
 .editor-toolbar {
   pointer-events: auto;
@@ -624,7 +637,7 @@
     margin-top: 45px;
     font-size: 10px;
   }
-  .editor-bottom { bottom: calc(19px + env(safe-area-inset-bottom)); }
+  .editor-bottom { padding: 6px 12px calc(8px + env(safe-area-inset-bottom)); }
   .editor-toolbar {
     gap: 5px;
     padding: 6px 12px;
@@ -675,7 +688,7 @@
   scrollbar-width: none;
   will-change: transform, opacity;
 }
-.editor-scroll { padding-bottom: calc(94px + var(--dock-padding, 0px)); }
+.editor-scroll { padding-bottom: calc(28px + var(--dock-padding, 0px)); }
 .style-dock-active .editor-toolbar {
   background-color: rgba(var(--glass-rgb), 0.9);
   backdrop-filter: none;
@@ -844,6 +857,9 @@
   display: flex;
   flex-direction: column;
 }
+.editor-pane .note-body-wrap > div[hidden] {
+  display: none;
+}
 .editor-pane .note-body-wrap > div {
   flex: 1 0 auto;
   display: flex;
@@ -938,6 +954,7 @@
   pointer-events: none;
 }
 .source-editor-wrap {
+  overflow-anchor: none;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -970,11 +987,6 @@
 }
 .source-editor::placeholder {
   color: var(--muted);
-}
-.editor-bottom {
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
 }
 .table-bar {
   display: flex;
@@ -1062,17 +1074,19 @@
   padding-top: 10px;
   color: var(--secondary-text);
 }
-.editor-pane .editor-bottom { bottom: 18px; }
 .editor-scroll-jump {
   position: absolute;
   right: 14px;
-  bottom: 84px;
+  bottom: calc(76px + env(safe-area-inset-bottom));
   z-index: 25;
   display: flex;
   flex-direction: column;
   gap: 2px;
   padding: 4px;
   border-radius: 999px;
+}
+.editor-pane:has(.editor-bottom[hidden]) .editor-scroll-jump {
+  bottom: calc(20px + env(safe-area-inset-bottom));
 }
 .editor-scroll-jump .icon-button {
   width: 36px;

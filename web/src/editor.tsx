@@ -7,6 +7,7 @@ import { BufferedSave } from './buffered-save'
 import { FluidPopover } from './FluidPopover'
 import { FolderPicker } from './ChoiceMenu'
 import { bindSelectionSafeInput, hideKeyboard, showKeyboard, useInputDock } from './input-motion'
+import { useMediaQuery } from './interaction'
 import { registerBackHandler } from './native'
 import { motionEnabled } from './motion'
 import {
@@ -49,6 +50,7 @@ import { addFile } from './media'
 import { normalizePaperToken, paperOptionFor } from './palette'
 import { canonicalJSON, countChars, emptyDoc, type NoteDB } from './store'
 import { noteClipboard } from './paste'
+import { bindSelectionScroll } from './selection-scroll'
 import { IconButton, Modal, SearchField, type ModalHandle } from './ui'
 import type { Doc, LocalRecord, Value } from './types'
 
@@ -90,6 +92,7 @@ export function NoteEditor({
 }) {
   const { t, i18n: i18nInst } = useTranslation()
   const activeLocale = i18nInst.resolvedLanguage || i18nInst.language
+  const touch = useMediaQuery('(pointer: coarse)')
   const [styleOpen, setStyle] = useState(false),
     [colorTray, setColorTray] = useState<ColorTray>(null),
     [lineSpacing, setLineSpacing] = useState<LineSpacingKey>(() => {
@@ -110,6 +113,7 @@ export function NoteEditor({
   const editorMenuId = useId()
   const findInput = useRef<HTMLInputElement>(null)
   const sourceTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const modeScroll = useRef<number | null>(null)
   const sourceModeRef = useRef(false)
   sourceModeRef.current = sourceMode
   const sourceTextRef = useRef(sourceText)
@@ -126,12 +130,6 @@ export function NoteEditor({
   useLayoutEffect(() => {
     if (findOpen) findInput.current?.focus({ preventScroll: true })
   }, [findOpen])
-  useLayoutEffect(() => {
-    const el = sourceTextareaRef.current
-    if (!sourceMode || !el) return
-    el.style.height = 'auto'
-    el.style.height = Math.max(260, el.scrollHeight) + 'px'
-  }, [sourceMode, sourceText])
   useEffect(() => {
     setSourceMode(false)
     sourceModeRef.current = false
@@ -253,6 +251,48 @@ export function NoteEditor({
     [record.id],
   )
   editorRef.current = editor
+  useLayoutEffect(() => {
+    const el = sourceTextareaRef.current
+    const scroll = scrollRef.current
+    if (!sourceMode || !el || !scroll) return
+    // Measuring an auto-height textarea temporarily collapses the scroll range.
+    const top = scroll.scrollTop
+    const atEnd = el.selectionStart === el.value.length && top > 0 &&
+      scroll.scrollHeight - scroll.clientHeight - top <= 32
+    el.style.height = 'auto'
+    el.style.height = Math.max(260, el.scrollHeight) + 'px'
+    scroll.scrollTop = atEnd ? scroll.scrollHeight : top
+  }, [sourceMode, sourceText])
+  useLayoutEffect(() => {
+    const ratio = modeScroll.current
+    const scroll = scrollRef.current
+    if (ratio === null || !scroll || !editor || editor.isDestroyed) return
+    modeScroll.current = null
+    const el = sourceTextareaRef.current
+    if (el && ratio === 1) el.setSelectionRange(el.value.length, el.value.length)
+    if (!touch) {
+      if (el) el.focus({ preventScroll: true })
+      else editor.view.focus()
+    }
+    // The dock, soft keyboard and images can finish resizing after the toggle.
+    const restore = () => {
+      scroll.scrollTop = ratio * Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+    }
+    restore()
+    const resize = new ResizeObserver(restore)
+    resize.observe(scroll)
+    if (surface.current) resize.observe(surface.current)
+    const pane = section.current!
+    const events = ['pointerdown', 'touchstart', 'wheel', 'keydown', 'beforeinput']
+    const stop = () => {
+      resize.disconnect()
+      clearTimeout(timer)
+      for (const event of events) pane.removeEventListener(event, stop, true)
+    }
+    const timer = setTimeout(stop, 500)
+    for (const event of events) pane.addEventListener(event, stop, { capture: true, passive: true })
+    return stop
+  }, [sourceMode, editor, touch])
   useEffect(() => {
     if (!editor || editor.isDestroyed) return
     editor.view.dom.setAttribute('aria-label', t('editor.bodyAria'))
@@ -262,6 +302,10 @@ export function NoteEditor({
     if (!editor || editor.isDestroyed) return
     return bindSelectionSafeInput(editor.view.dom)
   }, [editor])
+  useEffect(() => {
+    if (!touch || !editor || editor.isDestroyed || sourceMode || !scrollRef.current) return
+    return bindSelectionScroll(editor, scrollRef.current)
+  }, [editor, sourceMode, touch])
   useEffect(() => {
     const el = titleInputRef.current
     if (!el) return
@@ -273,9 +317,13 @@ export function NoteEditor({
       const ed = ctx.editor
       if (!ed) return null
       const searchState = searchKey.getState(ed.state)
+      const { empty, $from, $to } = ed.state.selection
+      const inTable = ed.isActive('table')
       return {
         task: ed.isActive('taskList'),
-        inTable: ed.isActive('table'),
+        inTable,
+        showTableBar: inTable && (empty || (!touch && $from.sameParent($to))),
+        selecting: touch && !empty,
         undo: ed.can().undo(),
         redo: ed.can().redo(),
         hitCount: searchState?.hits.length ?? 0,
@@ -335,6 +383,41 @@ export function NoteEditor({
       titleRef.current = record.value.title || ''
     }
   }, [record.rev, record.version, record.ownAckedVersion, record.dirty, editor])
+  useEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) return
+    let prevHeight = viewport.height
+    let raf1 = 0
+    let raf2 = 0
+    const onResize = () => {
+      const nextHeight = viewport.height
+      const shrank = prevHeight - nextHeight > 80
+      prevHeight = nextHeight
+      if (!shrank) return
+      if (!editor || editor.isDestroyed || !editor.isFocused || !editor.state.selection.empty) return
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          const scroller = scrollRef.current
+          if (!scroller || editor.isDestroyed || !editor.isFocused) return
+          try {
+            const coords = editor.view.coordsAtPos(editor.state.selection.head)
+            const bounds = scroller.getBoundingClientRect()
+            if (coords.bottom > bounds.bottom - 20) {
+              scroller.scrollTop += coords.bottom - bounds.bottom + 28
+            }
+          } catch {}
+        })
+      })
+    }
+    viewport.addEventListener('resize', onResize)
+    return () => {
+      viewport.removeEventListener('resize', onResize)
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+    }
+  }, [editor])
   useEffect(() => {
     const scroller = scrollRef.current
     const paper = surface.current
@@ -431,6 +514,12 @@ export function NoteEditor({
   }
   const toggleSourceMode = () => {
     if (!editor || editor.isDestroyed) return
+    const scroll = scrollRef.current
+    if (scroll) {
+      const max = scroll.scrollHeight - scroll.clientHeight
+      const top = Math.max(0, scroll.scrollTop)
+      modeScroll.current = max <= 0 || top === 0 ? 0 : max - top <= 32 ? 1 : top / max
+    }
     closeStyle(false)
     setMenu(false)
     if (!sourceMode) {
@@ -443,13 +532,9 @@ export function NoteEditor({
       sourceDirtyRef.current = false
       setSourceText(md)
       setSourceMode(true)
-      requestAnimationFrame(() => sourceTextareaRef.current?.focus({ preventScroll: true }))
     } else {
       syncSourceToEditor()
       setSourceMode(false)
-      requestAnimationFrame(() => {
-        if (!editor.isDestroyed) editor.commands.focus(undefined, { scrollIntoView: false })
-      })
     }
   }
   const paper = normalizePaperToken(record.value.bgColor)
@@ -735,7 +820,7 @@ export function NoteEditor({
           )}
         </article>
       </div>
-      {(scrollJump.top || scrollJump.bottom) && (
+      {(sourceMode || !state?.selecting) && (scrollJump.top || scrollJump.bottom) && (
         <div className="editor-scroll-jump glass" aria-label={t('editor.quickJumpAria')}>
           {scrollJump.top && (
             <IconButton
@@ -760,8 +845,8 @@ export function NoteEditor({
           )}
         </div>
       )}
-      <div className="editor-bottom">
-        {!sourceMode && state?.inTable && editor && (
+      <div className="editor-bottom" hidden={sourceMode}>
+        {!sourceMode && state?.showTableBar && editor && (
           <div
             className="table-bar glass"
             onPointerDown={(e) => {
@@ -793,64 +878,53 @@ export function NoteEditor({
             if ((e.target as HTMLElement).closest('button')) e.preventDefault()
           }}
         >
-          {!sourceMode && (
-            <>
-              <IconButton label={t('editor.styleToolbar')} expanded={styleOpen} onClick={toggleStyle}>
-                <Type size={22} />
-              </IconButton>
-              <IconButton
-                label={t('editor.insertTask')}
-                active={state?.task}
-                onClick={() => {
-                  const chain = editor?.chain()
-                  if (chain) (styleOpen ? chain : chain.focus()).toggleTaskList().run()
-                }}
-              >
-                <CheckCheck size={23} />
-              </IconButton>
-              <IconButton
-                label={t('editor.insertTable')}
-                active={state?.inTable}
-                onClick={() => {
-                  const chain = editor?.chain()
-                  if (chain) (styleOpen ? chain : chain.focus()).insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
-                }}
-              >
-                <Table2 size={21} />
-              </IconButton>
-              <span className="toolbar-divider" />
-              <IconButton
-                label={t('editor.insertImage')}
-                onClick={() => {
-                  if (inputRef.current) {
-                    inputRef.current.accept = 'image/*'
-                    inputRef.current.click()
-                  }
-                }}
-              >
-                <ImagePlus size={22} />
-              </IconButton>
-              <IconButton
-                label={t('editor.insertAttachment')}
-                onClick={() => {
-                  if (inputRef.current) {
-                    inputRef.current.accept = '*/*'
-                    inputRef.current.click()
-                  }
-                }}
-              >
-                <Paperclip size={22} />
-              </IconButton>
-              <span className="toolbar-divider" />
-            </>
-          )}
-          <IconButton
-            label={sourceMode ? t('editor.previewMode') : t('editor.sourceMode')}
-            active={sourceMode}
-            onClick={toggleSourceMode}
-          >
-            {sourceMode ? <Eye size={21} /> : <Code2 size={21} />}
+          <IconButton label={t('editor.styleToolbar')} expanded={styleOpen} onClick={toggleStyle}>
+            <Type size={22} />
           </IconButton>
+          <IconButton
+            label={t('editor.insertTask')}
+            active={state?.task}
+            onClick={() => {
+              const chain = editor?.chain()
+              if (chain) (styleOpen ? chain : chain.focus()).toggleTaskList().run()
+            }}
+          >
+            <CheckCheck size={23} />
+          </IconButton>
+          <IconButton
+            label={t('editor.insertTable')}
+            active={state?.inTable}
+            onClick={() => {
+              const chain = editor?.chain()
+              if (chain) (styleOpen ? chain : chain.focus()).insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
+            }}
+          >
+            <Table2 size={21} />
+          </IconButton>
+          <span className="toolbar-divider" />
+          <IconButton
+            label={t('editor.insertImage')}
+            onClick={() => {
+              if (inputRef.current) {
+                inputRef.current.accept = 'image/*'
+                inputRef.current.click()
+              }
+            }}
+          >
+            <ImagePlus size={22} />
+          </IconButton>
+          <IconButton
+            label={t('editor.insertAttachment')}
+            onClick={() => {
+              if (inputRef.current) {
+                inputRef.current.accept = '*/*'
+                inputRef.current.click()
+              }
+            }}
+          >
+            <Paperclip size={22} />
+          </IconButton>
+          <span className="toolbar-divider" />
           <IconButton
             label={t('editor.exportNote')}
             onClick={() => {

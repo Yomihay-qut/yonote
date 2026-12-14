@@ -179,7 +179,7 @@ export function useInputDock(open: boolean, root: RefObject<HTMLElement | null>)
         ? clamp(geometry.availableHeight - actualHeight, -geometry.height, baseHeight - actualHeight)
         : 0
       const progress = clamp(p)
-      const lift = Math.max(0, (panelHeight + 4) * progress - keyboard - shift)
+      const lift = Math.max(0, (panelHeight + 16) * progress - keyboard - shift)
       const toolbarOffset = shift - lift
       toolbar.style.transform = toolbarOffset ? `translate3d(0,${toolbarOffset}px,0)` : ''
       if (panel) {

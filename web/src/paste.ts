@@ -333,8 +333,8 @@ function scheduleRevealCursor(view: EditorView, scroller: HTMLElement | null): v
     try {
       const coords = view.coordsAtPos(view.state.selection.head)
       const bounds = scroller.getBoundingClientRect()
-      if (coords.bottom > bounds.bottom - 36) {
-        scroller.scrollTop += coords.bottom - bounds.bottom + 84
+      if (coords.bottom > bounds.bottom - 24) {
+        scroller.scrollTop += coords.bottom - bounds.bottom + 36
       } else if (coords.top < bounds.top + 12) {
         scroller.scrollTop += coords.top - bounds.top - 12
       }
@@ -356,6 +356,22 @@ class ExternalHTMLParser extends ProseMirrorDOMParser {
   }
 }
 
+let allowMarkdownInTextPaste = false
+
+function pasteMarkdownOrPlainText(view: EditorView, text: string, event?: ClipboardEvent, forcePlain = false): boolean {
+  const prev = allowMarkdownInTextPaste
+  const shiftPressed =
+    forcePlain ||
+    Boolean((view as unknown as { input?: { shiftKey?: boolean } }).input?.shiftKey) ||
+    Boolean((event as (ClipboardEvent & { shiftKey?: boolean }) | undefined)?.shiftKey)
+  allowMarkdownInTextPaste = !shiftPressed
+  try {
+    return view.pasteText(text, event)
+  } finally {
+    allowMarkdownInTextPaste = prev
+  }
+}
+
 function clipboardPlugin(schema: Schema, getScroller: () => HTMLElement | null) {
   return new Plugin({
     props: {
@@ -369,7 +385,8 @@ function clipboardPlugin(schema: Schema, getScroller: () => HTMLElement | null) 
           const normalized = text.replace(/\r\n?/g, '\n')
           return normalized ? new Slice(Fragment.from(schema.text(normalized)), 0, 0) : Slice.empty
         }
-        if (!plain && looksLikeMarkdown(text)) {
+        const forcePlain = plain && !allowMarkdownInTextPaste
+        if (!forcePlain && looksLikeMarkdown(text)) {
           const mdSlice = parseMarkdownToSlice(schema, text)
           if (mdSlice.content.size > 0) return mdSlice
         }
@@ -379,19 +396,34 @@ function clipboardPlugin(schema: Schema, getScroller: () => HTMLElement | null) 
         return html.includes('data-pm-slice') ? html : preStripPastedHTML(html)
       },
       handleDOMEvents: {
+        beforeinput(view, event) {
+          const ie = event as InputEvent
+          if (ie.isComposing || view.composing) return false
+          const type = ie.inputType
+          if (type !== 'insertFromPaste' && type !== 'insertText') return false
+          const data = ie.data
+          if (!data || (type === 'insertText' && data.length < 6 && !data.includes('\n'))) return false
+          if (view.state.selection.$from.parent.type.spec.code) return false
+          if (!looksLikeMarkdown(data)) return false
+          event.preventDefault()
+          return pasteMarkdownOrPlainText(view, data)
+        },
         paste(view, event) {
           const data = event.clipboardData
           const html = data?.getData('text/html')
           if (!html || html.includes('data-pm-slice')) return false
           const text = data?.getData('text/plain') || data?.getData('Text')
           if (!text) return false
+          const shiftPressed =
+            Boolean((view as unknown as { input?: { shiftKey?: boolean } }).input?.shiftKey) ||
+            Boolean((event as ClipboardEvent & { shiftKey?: boolean }).shiftKey)
           const inCode = !!view.state.selection.$from.parent.type.spec.code
           const oversized = html.length > MAX_RICH_HTML_BYTES
           const wrappedMarkdown = !inCode && isPlainWrapperHTML(html) && looksLikeMarkdown(text)
           if (!oversized && !wrappedMarkdown) return false
           // Skip oversized DOMs or plain HTML wrappers around Markdown source so clipboardTextParser handles it cleanly.
           event.preventDefault()
-          return view.pasteText(text, event)
+          return pasteMarkdownOrPlainText(view, text, event, shiftPressed)
         },
       },
       handlePaste(view, event, slice) {
@@ -405,7 +437,7 @@ function clipboardPlugin(schema: Schema, getScroller: () => HTMLElement | null) 
         if (!inCode && !view.state.selection.empty && /^https?:\/\/\S+$/i.test(text.trim())) return false
         if (!slice.content.size) {
           // HTML may consist entirely of placeholders despite having a useful plain-text alternative.
-          if (text && (!isBlankText(text) || !/[\r\n]/.test(text))) return view.pasteText(text, event)
+          if (text && (!isBlankText(text) || !/[\r\n]/.test(text))) return pasteMarkdownOrPlainText(view, text, event)
           return !!data
         }
 

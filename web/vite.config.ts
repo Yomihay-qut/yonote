@@ -6,7 +6,7 @@ export default defineConfig({
     react(),
     VitePWA({
       injectRegister: null,
-      registerType: 'prompt',
+      registerType: 'autoUpdate',
       includeAssets: ['icon.svg', 'icon-192.png', 'icon-512.png', 'icon-maskable.png'],
       manifest: {
         id: '/',

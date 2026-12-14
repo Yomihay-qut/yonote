@@ -148,11 +148,11 @@ describe('editor clipboard hooks', () => {
     editor = new Editor({ extensions: [...editorExtensions, noteClipboard(() => null)], content })
     return editor.view
   }
-  function paste(text: string, html = '') {
+  function paste(text: string, html = '', shiftKey = false) {
     const data = new DataTransfer()
     data.setData('text/plain', text)
     if (html) data.setData('text/html', html)
-    const event = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
+    const event = Object.assign(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }), { shiftKey })
     editor.view.dom.dispatchEvent(event)
     expect(event.defaultPrevented).toBe(true)
   }
@@ -224,5 +224,45 @@ describe('editor clipboard hooks', () => {
     expect(editor.getHTML()).toContain('<strong>重点</strong>')
     expect(editor.getText({ blockSeparator: '\n' })).toBe('重点' + body)
     expect(meta).toEqual([true, undefined])
+  })
+
+  it('parses Markdown from plain HTML wrappers even on large pastes, while Shift+paste keeps plain text', () => {
+    mount()
+    paste(
+      '## 标题\n\n- **5.备注：**正常',
+      '<div><span>## 标题\n\n- **5.备注：**正常</span></div>',
+    )
+    expect(editor.getHTML()).toContain('<h2>标题</h2>')
+    expect(editor.getHTML()).toContain('<strong>5.备注：</strong>正常')
+
+    mount()
+    const longMd = '**1.信息：**孙硕\n\n' + '甲'.repeat(2050)
+    paste(longMd, `<div>${longMd}</div>`)
+    expect(editor.getHTML()).toContain('<strong>1.信息：</strong>孙硕')
+
+    mount()
+    paste('## 保留井号\n\n- 保留列表', '<div>## 保留井号\n\n- 保留列表</div>', true)
+    expect(editor.getHTML()).toBe('<p>## 保留井号</p><p>- 保留列表</p>')
+  })
+
+  it('parses Markdown committed via Android IME clipboard beforeinput while ignoring single-char typing', () => {
+    mount()
+    const mdEvent = Object.assign(new Event('beforeinput', { bubbles: true, cancelable: true }), {
+      inputType: 'insertText',
+      data: '**5.备注：**孙硕\n\n- 列表项',
+      isComposing: false,
+    })
+    editor.view.dom.dispatchEvent(mdEvent)
+    expect(mdEvent.defaultPrevented).toBe(true)
+    expect(editor.getHTML()).toContain('<strong>5.备注：</strong>孙硕')
+    expect(editor.getHTML()).toContain('<ul><li><p>列表项</p></li></ul>')
+
+    const charEvent = Object.assign(new Event('beforeinput', { bubbles: true, cancelable: true }), {
+      inputType: 'insertText',
+      data: '字',
+      isComposing: false,
+    })
+    editor.view.dom.dispatchEvent(charEvent)
+    expect(charEvent.defaultPrevented).toBe(false)
   })
 })

@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { NoteEditor } from './editor'
+import i18n from './i18n'
 import PublicNote from './PublicNote'
 import { emptyDoc, NoteDB, save } from './store'
 
@@ -102,6 +103,75 @@ it('loads sized images through the public attachment route', async () => {
   } finally {
     await act(async () => root.unmount())
     container.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('keeps a single toggle and preserves scroll progress across source and preview layouts', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const db = new NoteDB('editor-dock-' + crypto.randomUUID())
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await save(db, 'dock-note', 'note', { title: '测试', content: emptyDoc })
+    const record = (await db.records.get('dock-note'))!
+    await act(async () => {
+      root.render(
+        <NoteEditor
+          record={record}
+          db={db}
+          connected={false}
+          folders={[]}
+          onBack={() => {}}
+          onUpdate={async () => {}}
+          onDelete={() => {}}
+          onHistory={() => {}}
+          onShare={() => {}}
+          notify={() => {}}
+        />,
+      )
+    })
+
+    const bottom = container.querySelector<HTMLElement>('.editor-bottom')!
+    const scroll = container.querySelector<HTMLElement>('.editor-scroll')!
+    Object.defineProperties(scroll, {
+      clientHeight: { get: () => bottom.hidden ? 600 : 500 },
+      scrollHeight: { get: () => bottom.hidden ? 3600 : 1500 },
+    })
+    scroll.scrollTop = 400
+    expect(bottom).toBeTruthy()
+    expect(bottom.hidden).toBe(false)
+
+    const sourceLabel = i18n.t('editor.sourceMode')
+    const previewLabel = i18n.t('editor.previewMode')
+    expect(bottom.querySelector(`[aria-label="${sourceLabel}"]`)).toBeNull()
+
+    const headerSourceBtn = container.querySelector<HTMLButtonElement>(`.editor-nav [aria-label="${sourceLabel}"]`)!
+    expect(headerSourceBtn).toBeTruthy()
+
+    await act(async () => {
+      headerSourceBtn.click()
+    })
+
+    expect(bottom.hidden).toBe(true)
+    expect(container.querySelectorAll(`[aria-label="${previewLabel}"]`)).toHaveLength(1)
+    expect(scroll.scrollTop).toBe(1200)
+    const preview = container.querySelector<HTMLButtonElement>(`.editor-nav [aria-label="${previewLabel}"]`)!
+    scroll.scrollTop = 2998
+    await act(async () => preview.click())
+    expect(scroll.scrollTop).toBe(1000)
+    expect(bottom.hidden).toBe(false)
+    expect(container.querySelectorAll(`[aria-label="${sourceLabel}"]`)).toHaveLength(1)
+    await act(async () => headerSourceBtn.click())
+    expect(scroll.scrollTop).toBe(3000)
+    scroll.scrollTop = 0
+    await act(async () => preview.click())
+    expect(scroll.scrollTop).toBe(0)
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+    await db.delete()
     vi.unstubAllGlobals()
   }
 })
