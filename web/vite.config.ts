@@ -1,9 +1,16 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
+import { version } from './package.json'
 export default defineConfig({
   plugins: [
     react(),
+    {
+      name: 'yonote-version',
+      generateBundle() {
+        this.emitFile({ type: 'asset', fileName: 'version.txt', source: version + '\n' })
+      },
+    },
     VitePWA({
       injectRegister: null,
       registerType: 'autoUpdate',

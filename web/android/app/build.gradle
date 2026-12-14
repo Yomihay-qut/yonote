@@ -1,5 +1,7 @@
 apply plugin: 'com.android.application'
 
+def webPackage = new groovy.json.JsonSlurper().parse(rootProject.file('../package.json'))
+
 android {
     namespace = "top.yomihay.yonote"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -8,7 +10,7 @@ android {
         minSdkVersion = rootProject.ext.minSdkVersion
         targetSdkVersion = rootProject.ext.targetSdkVersion
         versionCode = (System.getenv('YONOTE_VERSION_CODE') ?: '1').toInteger()
-        versionName = (System.getenv('YONOTE_VERSION_NAME') ?: '1.2.4')
+        versionName = webPackage.version
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

@@ -8,14 +8,14 @@ COPY web/ ./
 RUN npm run build
 
 FROM golang:1.25-alpine AS server-builder
-ARG APP_VERSION=1.2.4
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
 RUN rm -rf ./webdist
 COPY --from=web-builder /src/web/dist ./webdist
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VERSION}" -o /out/yonote .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/yonote . \
+ && test "$(/out/yonote -version)" = "$(cat webdist/version.txt)"
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata \

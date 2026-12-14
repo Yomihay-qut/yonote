@@ -139,6 +139,15 @@ func (a *app) routes() http.Handler {
 	})
 }
 
+func setWebHeaders(w http.ResponseWriter, name string) {
+	if strings.HasSuffix(name, ".webmanifest") {
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+	} else if name == "sw.js" || name == "index.html" || name == "version.txt" {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+}
+
 func (a *app) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, webFS fs.FS, name string) bool {
 	f, err := webFS.Open(name)
 	if err != nil {
@@ -153,12 +162,7 @@ func (a *app) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, webFS fs
 	if !ok {
 		return false
 	}
-	if strings.HasSuffix(name, ".webmanifest") {
-		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-	} else if name == "sw.js" || name == "index.html" {
-		w.Header().Set("Cache-Control", "no-cache")
-	}
+	setWebHeaders(w, name)
 	http.ServeContent(w, r, info.Name(), info.ModTime(), rs)
 	return true
 }
@@ -174,12 +178,7 @@ func (a *app) serveWeb(w http.ResponseWriter, r *http.Request) {
 		p := filepath.Join(cleanWeb, filepath.FromSlash(rel))
 		if p == cleanWeb || strings.HasPrefix(p, cleanWeb+string(filepath.Separator)) {
 			if st, err := os.Stat(p); err == nil && !st.IsDir() {
-				if strings.HasSuffix(p, ".webmanifest") {
-					w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
-					w.Header().Set("Cache-Control", "no-cache")
-				} else if strings.HasSuffix(p, string(filepath.Separator)+"sw.js") {
-					w.Header().Set("Cache-Control", "no-cache")
-				}
+				setWebHeaders(w, filepath.Base(p))
 				http.ServeFile(w, r, p)
 				return
 			}

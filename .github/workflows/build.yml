@@ -24,6 +24,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Check product versions and release tag
+        run: |
+          node scripts/version.mjs check
+          node --test scripts/version.test.mjs
       - name: Install, test and build frontend
         working-directory: web
         run: |
@@ -60,9 +64,9 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           mkdir -p ../release
-          VER="${GITHUB_REF_NAME#v}"
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.appVersion=${VER}" -o ../release/yonote-linux-amd64 .
-          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.appVersion=${VER}" -o ../release/yonote-linux-arm64 .
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../release/yonote-linux-amd64 .
+          test "$(../release/yonote-linux-amd64 -version)" = "$(cat webdist/version.txt)"
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../release/yonote-linux-arm64 .
       - uses: actions/upload-artifact@v4
         with:
           name: server
@@ -70,11 +74,12 @@ jobs:
           retention-days: 7
 
   docker:
+    needs: web
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Verify Docker image build
-        run: docker build --build-arg APP_VERSION="${GITHUB_REF_NAME#v}" -t yonote:ci .
+        run: docker build -t yonote:ci .
 
   android:
     if: github.event_name != 'pull_request'
@@ -133,7 +138,6 @@ jobs:
           YONOTE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           YONOTE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           YONOTE_VERSION_CODE: ${{ github.run_number }}
-          YONOTE_VERSION_NAME: ${{ github.ref_name }}
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease
@@ -192,7 +196,7 @@ jobs:
           retention-days: 14
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [web, server, docker, android, windows]
     runs-on: ubuntu-24.04
     permissions:
@@ -209,7 +213,7 @@ jobs:
           mkdir -p release bundle/deploy
           cp -a deploy/. bundle/deploy/
           cp README.md README.en.md README.ja.md README.ko.md LICENSE bundle/
-          if [ -f artifacts/android/yonote.apk ]; then
+          if [ "${{ needs.android.outputs.signed }}" = "true" ]; then
             cp artifacts/android/yonote.apk "release/yonote-android-${GITHUB_REF_NAME}.apk"
           fi
           cp artifacts/windows/yonote-windows-setup.exe "release/yonote-windows-setup-${GITHUB_REF_NAME}.exe"

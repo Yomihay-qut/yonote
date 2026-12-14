@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"net/netip"
@@ -14,8 +15,6 @@ import (
 	"syscall"
 	"time"
 )
-
-var appVersion = "1.2.4"
 
 type app struct {
 	db               *sql.DB
@@ -36,7 +35,12 @@ func main() {
 	dir := flag.String("data", "./data", "data directory")
 	web := flag.String("web", "", "optional external web assets directory (defaults to embedded UI)")
 	backup := flag.String("backup", "", "write consistent SQLite snapshot and exit")
+	version := flag.Bool("version", false, "print the application version and exit")
 	flag.Parse()
+	if *version {
+		fmt.Println(appVersion)
+		return
+	}
 	a, e := openApp(*dir, *web, os.Getenv("YONOTE_ORIGIN"))
 	if e != nil {
 		log.Fatal(e)

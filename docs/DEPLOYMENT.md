@@ -48,11 +48,14 @@ curl http://127.0.0.1:8787/api/health
 
 ```bash
 sudo mkdir -p /opt/yonote
-sudo tar -xzf yonote-server-linux-amd64-v1.2.4.tar.gz -C /opt/yonote
+read -rp '下载的发布标签（含 v）> ' tag
+sudo tar -xzf "yonote-server-linux-amd64-${tag}.tar.gz" -C /opt/yonote
 sudo useradd --system --home /var/lib/yonote --shell /usr/sbin/nologin yonote
 sudo install -d -o yonote -g yonote -m 700 /var/lib/yonote
 sudo chmod 755 /opt/yonote/yonote
 ```
+
+从 1.2.9 起，运行 `/opt/yonote/yonote -version` 可查看服务端版本。启动后访问站点的 `/version.txt` 核对 Web 版本。详见[版本发布与回滚](RELEASING.md)。
 
 2. 配置环境变量与 systemd 服务：
 

@@ -10,6 +10,8 @@
 
 ## 提交 Pull Request 前的检查
 
+在仓库根目录运行 `node scripts/version.mjs check` 和 `node --test scripts/version.test.mjs`。普通改动沿用当前产品版本。准备发版时按[版本发布流程](docs/RELEASING.md)统一更新。
+
 1. **前端测试与构建**
    ```bash
    cd web

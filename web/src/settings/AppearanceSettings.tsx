@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next'
+import { version } from '../../package.json'
 import { LANGUAGE_NATIVE_NAMES, SUPPORTED_LOCALES, detectSystemLocale, type LanguagePreference } from '../i18n'
 import { Monitor, Moon, Sun } from 'lucide-react'
 import { ChoiceMenu } from '../ChoiceMenu'
@@ -92,7 +93,7 @@ export function AppearanceSettings({ theme, setTheme, accent, setAccent, motion,
           />
         </label>
       </div>
-      <div className="version-label">{t('app.versionLabel', { version: '1.0.0' })}</div>
+      <div className="version-label">{t('app.versionLabel', { version })}</div>
     </div>
   )
 }

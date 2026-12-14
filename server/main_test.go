@@ -418,6 +418,13 @@ func TestPublicShareAndSPARoutes(t *testing.T) {
 	if e := os.WriteFile(filepath.Join(c.a.web, "app.js"), []byte("export const app = 'yonote';"), 0600); e != nil {
 		t.Fatal(e)
 	}
+	if e := os.WriteFile(filepath.Join(c.a.web, "version.txt"), []byte(appVersion+"\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	version := c.request("GET", "/version.txt", nil)
+	if version.Code != 200 || version.Body.String() != appVersion+"\n" || version.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("unexpected version response: %d %q %v", version.Code, version.Body.String(), version.Header())
+	}
 	saved := c.push(note("public-page-note", "分享标题", "公开正文"), 0)
 	var link struct{ Token string }
 	mustJSON(t, c.request("POST", "/api/shares/"+saved.Record.ID, nil), 201, &link)
