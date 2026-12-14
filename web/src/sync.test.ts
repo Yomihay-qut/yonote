@@ -56,6 +56,29 @@ afterEach(async () => {
 })
 
 describe('actual sync engine network flow', () => {
+  it('isolates a rejected mutation without dropping a valid neighbor or blocking the pull', async () => {
+    const { db, engine, states } = setup()
+    await save(db, 'bad-note', 'note', { title: 'rejected' })
+    await save(db, 'valid-note', 'note', { title: 'ok' })
+    const pending = await db.outbox.get('bad-note')
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/sync')) {
+        const { mutations } = JSON.parse(String(init?.body))
+        if (mutations.some((m: Outbox) => m.record.id === 'bad-note')) return json({ error: 'rejected' }, 400)
+        return json({
+          receipts: [{ opId: mutations[0].opId, id: 'valid-note', version: 3 }],
+          hasOtherChanges: false, nextCursor: 3,
+        })
+      }
+      return json({ records: [record('other-note', 4)], cursor: 4, more: false })
+    })
+    await engine.run()
+    expect(await db.outbox.toArray()).toEqual([pending])
+    expect((await db.records.get('valid-note'))?.dirty).toBe(0)
+    expect((await db.records.get('other-note'))?.version).toBe(4)
+    expect(states.at(-1)).toMatchObject({ status: 'error', message: 'rejected' })
+  })
+
   it('does not acknowledge edits by array position when the operation id is wrong', async () => {
     const { db, engine, states } = setup()
     await save(db, 'retry-note', 'note', { title: 'draft' })

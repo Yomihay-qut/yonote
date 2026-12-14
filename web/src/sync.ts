@@ -11,16 +11,17 @@ type SyncPushResponse = {
 // Validate the entire batch before clearing any local draft. Position is not
 // an identity: a reordered or missing receipt must never acknowledge a neighbor.
 function matchReceipts(chunk: Outbox[], receipts: Receipt[]) {
+  if (!Array.isArray(receipts) || receipts.length !== chunk.length) throw Error(i18n.t('sync.invalidReceipt'))
   const byOp = new Map(receipts.map((receipt) => [receipt.opId, receipt]))
   return chunk.map((sent) => {
     const receipt = byOp.get(sent.opId)
     const version = receipt?.record?.version ?? receipt?.version
     if (
-      !receipt || byOp.size !== chunk.length || receipts.length !== chunk.length ||
+      !receipt ||
       (receipt.id !== undefined && receipt.id !== sent.id) ||
-      (receipt.record && receipt.record.id !== sent.id) ||
+      (receipt.record && (receipt.record.id !== sent.id || receipt.record.kind !== sent.record.kind)) ||
       (!receipt.record && (!receipt.id || receipt.serverMerged || receipt.purged)) ||
-      !Number.isSafeInteger(version) || !version || version < 0
+      version === undefined || !Number.isSafeInteger(version) || version < 1
     ) {
       throw Error(i18n.t('sync.invalidReceipt'))
     }
@@ -173,7 +174,7 @@ export class SyncEngine {
     clearTimeout(this.timer)
     this.timer = setTimeout(() => void this.run(), ms)
   }
-  private async sendChunk(chunk: Outbox[]): Promise<SyncPushResponse> {
+  private async sendChunk(chunk: Outbox[]): Promise<boolean> {
     const cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
     const prevByOp = await markChunkInFlight(this.db, chunk)
     const res = await api<SyncPushResponse>(this.session!, '/api/sync', {
@@ -192,14 +193,16 @@ export class SyncEngine {
         compact: true,
       }),
     })
-    if (this.stopped) return res
+    if (this.stopped) return false
     for (const { sent, receipt } of matchReceipts(chunk, res.receipts)) {
       await applyReceipt(this.db, sent, receipt)
     }
-    if (res.hasOtherChanges === false && typeof res.nextCursor === 'number') {
+    if (res.hasOtherChanges === false && res.nextCursor !== undefined &&
+        Number.isSafeInteger(res.nextCursor) && res.nextCursor >= cursor) {
       await advanceCursor(this.db, res.nextCursor)
+      return true
     }
-    return res
+    return false
   }
   async run() {
     if (this.running || this.stopped) return
@@ -248,55 +251,44 @@ export class SyncEngine {
       }
     }
   }
-  private async syncOnce() {
-    if (!this.session) return
-    let outgoingError: unknown
-    let pushedAny = false
+
+  // Work on one snapshot. Edits made during upload stay queued for the next
+  // debounced run, and active folders always arrive ahead of their members.
+  private async pushOutbox(): Promise<boolean> {
+    const batch = await this.db.outbox.toArray()
+    const isActiveFolder = (a: Outbox) => a.record.kind === 'folder' && !a.record.deletedAt
+    const groups = [
+      ...chunkOutbox(batch.filter(isActiveFolder)),
+      ...chunkOutbox(batch.filter((a) => !isActiveFolder(a))),
+    ]
     let canSkipPull = false
-    try {
-      // Send active folders first, then other records in bounded batches so folders always exist before referencing notes.
-      // Flush only a single snapshot per run so continuous typing during upload respects debounce instead of 0ms re-pushing.
-      const batch = await this.db.outbox.toArray()
-      if (batch.length) {
-        const activeFolders = batch.filter((a) => a.record.kind === 'folder' && !a.record.deletedAt)
-        const rest = batch.filter((a) => !(a.record.kind === 'folder' && !a.record.deletedAt))
-        const groups = [
-          ...(activeFolders.length ? chunkOutbox(activeFolders) : []),
-          ...(rest.length ? chunkOutbox(rest) : []),
-        ]
-        for (const chunk of groups) {
-          if (this.stopped) return
+    let failure: unknown
+    for (const chunk of groups) {
+      if (this.stopped) return false
+      try {
+        canSkipPull = await this.sendChunk(chunk)
+      } catch (error) {
+        if (chunk.length === 1) {
+          failure ??= error
+          continue
+        }
+        // Retry separately so one rejected note doesn't block the others.
+        for (const item of chunk) {
+          if (this.stopped) return false
           try {
-            const res = await this.sendChunk(chunk)
-            if (this.stopped) return
-            pushedAny = true
-            canSkipPull = res.hasOtherChanges === false && typeof res.nextCursor === 'number'
-          } catch (e) {
-            if (chunk.length > 1) {
-              // Isolate a single malformed mutation so valid edits in the same batch still commit.
-              for (const item of chunk) {
-                if (this.stopped) return
-                try {
-                  const res = await this.sendChunk([item])
-                  if (this.stopped) return
-                  pushedAny = true
-                  canSkipPull = res.hasOtherChanges === false && typeof res.nextCursor === 'number'
-                } catch (itemErr) {
-                  outgoingError ??= itemErr
-                  canSkipPull = false
-                }
-              }
-            } else {
-              outgoingError ??= e
-              canSkipPull = false
-            }
+            canSkipPull = await this.sendChunk([item])
+          } catch (itemError) {
+            failure ??= itemError
           }
         }
       }
-    } catch (e) {
-      outgoingError = e
-      canSkipPull = false
     }
+    if (failure) throw failure
+    return canSkipPull
+  }
+
+  private async uploadAttachments(session: Session) {
+    let outgoingError: unknown
     const attachments = await this.db.attachments.where('uploaded').equals(0).toArray()
     for (const a of attachments) {
       if (this.stopped) return
@@ -308,7 +300,7 @@ export class SyncEngine {
         if (hash) {
           try {
             const check = await api<{ exists?: boolean; hash?: string }>(
-              this.session,
+              session,
               '/api/attachments/check',
               {
                 method: 'POST',
@@ -328,7 +320,7 @@ export class SyncEngine {
         form.set('file', a.blob, a.name)
         form.set('id', a.id)
         form.set('noteId', a.noteId)
-        const res = await api<{ hash: string }>(this.session, '/api/attachments', {
+        const res = await api<{ hash: string }>(session, '/api/attachments', {
           method: 'POST',
           body: form,
         })
@@ -338,24 +330,50 @@ export class SyncEngine {
         outgoingError ??= e
       }
     }
-    if (!(pushedAny && !outgoingError && canSkipPull)) {
-      let more = true
-      let cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
-      let persistCursor = true
-      while (more) {
-        if (this.stopped) return
-        const res = await api<{ records: RecordData[]; cursor: number; more: boolean }>(
-          this.session,
-          '/api/changes?cursor=' + cursor,
-        )
-        if (this.stopped) return
-        if (res.more && res.cursor <= cursor) throw Error(i18n.t('sync.invalidReceipt'))
-        persistCursor = await applyPull(this.db, res.records, res.cursor, persistCursor)
-        cursor = res.cursor
-        more = res.more
-      }
-    }
     if (outgoingError) throw outgoingError
+  }
+
+  private async pullChanges(session: Session) {
+    // The network cursor always moves forward. The durable cursor waits for
+    // any unacknowledged write that prevented us from applying a remote row.
+    let more = true
+    let cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
+    let persistCursor = true
+    while (more) {
+      if (this.stopped) return
+      const res = await api<{ records: RecordData[]; cursor: number; more: boolean }>(
+        session,
+        '/api/changes?cursor=' + cursor,
+      )
+      if (this.stopped) return
+      if (!Number.isSafeInteger(res.cursor) || res.cursor < cursor || (res.more && res.cursor === cursor)) {
+        throw Error(i18n.t('sync.invalidReceipt'))
+      }
+      persistCursor = await applyPull(this.db, res.records, res.cursor, persistCursor)
+      cursor = res.cursor
+      more = res.more
+    }
+  }
+
+  private async syncOnce() {
+    if (!this.session) return
+    let failure: unknown
+    let canSkipPull = false
+    try {
+      canSkipPull = await this.pushOutbox()
+    } catch (error) {
+      failure = error
+    }
+    if (this.stopped) return
+    try {
+      await this.uploadAttachments(this.session)
+    } catch (error) {
+      failure ??= error
+    }
+    // Keep receiving other-device edits even if one upload failed.
+    if (!this.stopped && (!canSkipPull || failure)) await this.pullChanges(this.session)
+    if (this.stopped) return
+    if (failure) throw failure
     this.retries = 0
     const pending = await this.db.outbox.count()
     this.hasRemainingOutbox = pending > 0
