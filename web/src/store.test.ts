@@ -26,6 +26,32 @@ afterEach(async () => {
 })
 
 describe('durable outbox acknowledgement', () => {
+  it('keeps the original editing base when a merge arrives while another local edit is queued', async () => {
+    const db = database()
+    const id = 'merge-in-flight'
+    await applyPull(db, [record(id, 5, 'original')], 5)
+    await save(db, id, 'note', { title: 'phone' })
+    const sent = (await db.outbox.get(id))!
+    await markChunkInFlight(db, [sent])
+    await save(db, id, 'note', { title: 'phone again' })
+    await applyReceipt(db, sent, { opId: sent.opId, serverMerged: true, record: record(id, 7, 'desktop + phone') })
+    await save(db, id, 'note', { title: 'phone final' })
+    expect(await db.outbox.get(id)).toMatchObject({ base: 5, record: { value: { title: 'phone final' } } })
+    expect((await db.records.get(id))?.unackedOpIds).toBeUndefined()
+  })
+
+  it('does not promote buffered text to a merged version the editor has not seen', async () => {
+    const db = database()
+    const id = 'merged-while-typing'
+    await applyPull(db, [record(id, 5, 'original')], 5)
+    await save(db, id, 'note', { title: 'phone' })
+    const sent = (await db.outbox.get(id))!
+    await applyReceipt(db, sent, { opId: sent.opId, serverMerged: true, record: record(id, 7, 'desktop + phone') })
+    expect(await db.records.get(id)).toMatchObject({ dirty: 0, version: 7, value: { title: 'desktop + phone' } })
+    await save(db, id, 'note', { title: 'still typing' }, undefined, 5)
+    expect((await db.outbox.get(id))?.base).toBe(5)
+  })
+
   it('retains edits made while an earlier revision is in flight and rebases the queued mutation', async () => {
     const db = database()
     await applyPull(db, [record('note-one', 7, '原始内容')], 7)

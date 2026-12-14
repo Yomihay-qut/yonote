@@ -355,7 +355,11 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
       updatedAt: ackedUpdatedAt,
     }
     const ackedHash = recordContentHash(ackedRecord.kind, ackedRecord.deletedAt, ackedRecord.value)
-    const nextOwnAck = Math.max(current?.ownAckedVersion || 0, ackedVersion)
+    // A merged document includes edits the local writer hasn't seen. It can
+    // replace a clean snapshot, but cannot raise a buffered draft's base.
+    const merged = result.serverMerged || (result.record && sent.record.value.content &&
+      ackedHash !== recordContentHash(sent.record.kind, sent.record.deletedAt, sent.record.value))
+    const nextOwnAck = merged ? current?.ownAckedVersion : Math.max(current?.ownAckedVersion || 0, ackedVersion)
 
     if (pending?.opId === sent.opId) {
       await putRecord(db, {
@@ -367,7 +371,7 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
         unackedOpIds: undefined,
       })
       await db.outbox.delete(sent.id)
-    } else if (current && pending && ackedVersion > current.version) {
+    } else if (current && ackedVersion > current.version) {
       const localHash = recordContentHash(current.kind, current.deletedAt, current.value)
       if (localHash === ackedHash) {
         await putRecord(db, {
@@ -379,50 +383,24 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
           ownAckedVersion: nextOwnAck,
           unackedOpIds: undefined,
         })
-        await db.outbox.delete(sent.id)
+        if (pending) await db.outbox.delete(sent.id)
       } else {
-        const keepUnacked = current.unackedOpIds?.includes(pending.opId) ? [pending.opId] : undefined
+        // The queue is keyed by note. A newer draft may replace the sent op
+        // before its receipt arrives, or a prior revert may have removed it.
+        const pendingInFlight = pending && current.unackedOpIds?.includes(pending.opId)
         const r: LocalRecord = {
           ...current,
-          version: ackedVersion,
-          syncedHash: ackedHash,
-          ownAckedVersion: nextOwnAck,
-          unackedOpIds: keepUnacked,
-        }
-        await putRecord(db, r)
-        await db.outbox.put({
-          ...pending,
-          opId: uuid(),
-          base: ackedVersion,
-          record: plainRecord(r),
-        })
-      }
-    } else if (current && !pending && ackedVersion > current.version) {
-      const localHash = recordContentHash(current.kind, current.deletedAt, current.value)
-      if (localHash === ackedHash) {
-        await putRecord(db, {
-          ...current,
-          version: ackedVersion,
-          updatedAt: ackedUpdatedAt,
-          dirty: 0,
-          syncedHash: ackedHash,
-          ownAckedVersion: nextOwnAck,
-          unackedOpIds: undefined,
-        })
-      } else {
-        const r: LocalRecord = {
-          ...current,
-          version: ackedVersion,
           dirty: 1,
+          version: ackedVersion,
           syncedHash: ackedHash,
           ownAckedVersion: nextOwnAck,
-          unackedOpIds: undefined,
+          unackedOpIds: pendingInFlight ? [pending.opId] : undefined,
         }
         await putRecord(db, r)
-        await db.outbox.put({
+        if (!pendingInFlight) await db.outbox.put({
           id: current.id,
           opId: uuid(),
-          base: ackedVersion,
+          base: merged ? (pending?.base ?? sent.base) : ackedVersion,
           rev: current.rev,
           record: plainRecord(r),
         })
@@ -447,10 +425,13 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
     }
   })
 }
-export async function applyPull(db: NoteDB, records: RecordData[], cursor: number) {
-  await db.transaction('rw', db.records, db.summaries, db.search, db.meta, async () => {
+export async function applyPull(db: NoteDB, records: RecordData[], cursor: number, persistCursor = true) {
+  return db.transaction('rw', db.records, db.summaries, db.search, db.meta, async () => {
     for (const r of records) {
       const old = await db.records.get(r.id)
+      // A timed-out push may already have committed. Visit this page again
+      // after replay, even if the rest of this pull spans several pages.
+      if (old?.dirty && old.unackedOpIds?.length && r.version > old.version) persistCursor = false
       if (!old?.dirty && (!old || old.version < r.version))
         await putRecord(db, {
           ...r,
@@ -461,8 +442,8 @@ export async function applyPull(db: NoteDB, records: RecordData[], cursor: numbe
           unackedOpIds: undefined,
         })
     }
-    const prev = Number((await db.meta.get('cursor'))?.value || 0)
-    await db.meta.put({ key: 'cursor', value: Math.max(prev, cursor) })
+    if (persistCursor) await advanceCursor(db, cursor)
+    return persistCursor
   })
 }
 export async function advanceCursor(db: NoteDB, cursor: number) {

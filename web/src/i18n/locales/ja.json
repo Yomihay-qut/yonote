@@ -139,6 +139,7 @@
     "partialSynced": "ローカル変更を保存しました。同期を続行中…",
     "allSynced": "すべて同期済み",
     "retryLater": "後で再同期します",
+    "invalidReceipt": "同期応答が無効です。ローカルの変更を保持し、後で再試行します。",
     "serverRequestFailed": "サーバーリクエスト失敗（{{status}}）",
     "httpsRequired": "サーバーアドレスには HTTPS を使用してください",
     "homeUrlRequired": "サーバーのベース URL を入力してください"
@@ -515,6 +516,8 @@
     "keyLimit30": "API キーは最大 30 個まで作成できます",
     "keyNameLen": "キー名は 1〜80 文字で入力してください",
     "keywordTooLong": "検索キーワードが長すぎます",
+    "invalidQuery": "検索キーワードに無効な文字が含まれています。",
+    "operationIdReused": "この変更 ID は別のレコードで使用されています。",
     "titleTooLong": "タイトルは最大 500 文字です",
     "folderNameRequired": "フォルダー名を入力してください"
   }

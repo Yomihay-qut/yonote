@@ -77,6 +77,7 @@ export type ApiKeyInfo = {
 export type HistoryEntry = { id: string; createdAt: string; record: RecordData }
 export type Receipt = {
   opId: string
+  serverMerged?: boolean
   id?: string
   version?: number
   updatedAt?: string

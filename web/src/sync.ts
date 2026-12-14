@@ -8,6 +8,26 @@ type SyncPushResponse = {
   hasOtherChanges?: boolean
 }
 
+// Validate the entire batch before clearing any local draft. Position is not
+// an identity: a reordered or missing receipt must never acknowledge a neighbor.
+function matchReceipts(chunk: Outbox[], receipts: Receipt[]) {
+  const byOp = new Map(receipts.map((receipt) => [receipt.opId, receipt]))
+  return chunk.map((sent) => {
+    const receipt = byOp.get(sent.opId)
+    const version = receipt?.record?.version ?? receipt?.version
+    if (
+      !receipt || byOp.size !== chunk.length || receipts.length !== chunk.length ||
+      (receipt.id !== undefined && receipt.id !== sent.id) ||
+      (receipt.record && receipt.record.id !== sent.id) ||
+      (!receipt.record && (!receipt.id || receipt.serverMerged || receipt.purged)) ||
+      !Number.isSafeInteger(version) || !version || version < 0
+    ) {
+      throw Error(i18n.t('sync.invalidReceipt'))
+    }
+    return { sent, receipt }
+  })
+}
+
 const MAX_BATCH_COUNT = 50
 const MAX_BATCH_BYTES = 2 * 1024 * 1024
 const FOCUS_COOLDOWN_MS = 15_000
@@ -173,11 +193,8 @@ export class SyncEngine {
       }),
     })
     if (this.stopped) return res
-    const byOp = new Map(res.receipts.map((r) => [r.opId, r]))
-    for (let i = 0; i < chunk.length; i++) {
-      const sent = chunk[i]
-      const rec = byOp.get(sent.opId) ?? res.receipts[i]
-      if (rec) await applyReceipt(this.db, sent, rec)
+    for (const { sent, receipt } of matchReceipts(chunk, res.receipts)) {
+      await applyReceipt(this.db, sent, receipt)
     }
     if (res.hasOtherChanges === false && typeof res.nextCursor === 'number') {
       await advanceCursor(this.db, res.nextCursor)
@@ -323,15 +340,18 @@ export class SyncEngine {
     }
     if (!(pushedAny && !outgoingError && canSkipPull)) {
       let more = true
+      let cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
+      let persistCursor = true
       while (more) {
         if (this.stopped) return
-        const cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
         const res = await api<{ records: RecordData[]; cursor: number; more: boolean }>(
           this.session,
           '/api/changes?cursor=' + cursor,
         )
         if (this.stopped) return
-        await applyPull(this.db, res.records, res.cursor)
+        if (res.more && res.cursor <= cursor) throw Error(i18n.t('sync.invalidReceipt'))
+        persistCursor = await applyPull(this.db, res.records, res.cursor, persistCursor)
+        cursor = res.cursor
         more = res.more
       }
     }

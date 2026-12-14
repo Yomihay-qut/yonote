@@ -35,6 +35,8 @@ const SERVER_ERROR_KEY_MAP: Record<string, string> = {
   '请至少选择一项权限': 'serverErrors.keyNeedScope',
   '最多可创建 30 个接入密钥': 'serverErrors.keyLimit30',
   '密钥名称需为 1–80 字符': 'serverErrors.keyNameLen',
+  '搜索关键词包含无效字符': 'serverErrors.invalidQuery',
+  '改动 ID 已用于其他记录': 'serverErrors.operationIdReused',
   '关键词过长': 'serverErrors.keywordTooLong',
   '标题最多 500 字': 'serverErrors.titleTooLong',
   '请填写文件夹名称': 'serverErrors.folderNameRequired',

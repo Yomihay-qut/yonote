@@ -141,6 +141,7 @@
     "partialSynced": "Local changes saved; syncing remaining items…",
     "allSynced": "All changes synced",
     "retryLater": "Sync failed; retrying later",
+    "invalidReceipt": "Invalid sync response. Local changes are saved and will be retried.",
     "serverRequestFailed": "Server request failed ({{status}})",
     "httpsRequired": "Server URL must use HTTPS",
     "homeUrlRequired": "Please enter the server base URL"
@@ -520,6 +521,8 @@
     "keyLimit30": "Maximum 30 API keys allowed",
     "keyNameLen": "Key name must be 1–80 characters",
     "keywordTooLong": "Search query is too long",
+    "invalidQuery": "The search contains invalid characters.",
+    "operationIdReused": "This change ID belongs to another record.",
     "titleTooLong": "Title must be at most 500 characters",
     "folderNameRequired": "Please enter a folder name"
   }

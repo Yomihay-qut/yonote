@@ -56,6 +56,52 @@ afterEach(async () => {
 })
 
 describe('actual sync engine network flow', () => {
+  it('does not acknowledge edits by array position when the operation id is wrong', async () => {
+    const { db, engine, states } = setup()
+    await save(db, 'retry-note', 'note', { title: 'draft' })
+    const pending = await db.outbox.get('retry-note')
+    vi.stubGlobal('fetch', async (url: string) => url.endsWith('/api/sync')
+      ? json({ receipts: [{ opId: 'unrelated', id: 'retry-note', version: 2 }], nextCursor: 2, hasOtherChanges: false })
+      : json({ records: [], cursor: 0, more: false }))
+    await engine.run()
+    expect(await db.outbox.get('retry-note')).toEqual(pending)
+    expect((await db.records.get('retry-note'))?.dirty).toBe(1)
+    expect(states.at(-1)?.status).toBe('error')
+  })
+
+  it('retries a merged write after a lost response and pulls subsequent changes to the same note', async () => {
+    const { db, engine, states } = setup()
+    const id = 'replay-note'
+    await applyPull(db, [record(id, 1, 'initial')], 1)
+    await save(db, id, 'note', { title: 'phone' })
+    const queued = (await db.outbox.get(id))!
+    const cursors: number[] = []
+    const operations: string[] = []
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/sync')) {
+        operations.push(JSON.parse(String(init?.body)).mutations[0].opId)
+        if (operations.length === 1) throw Error('response lost')
+        return json({
+          receipts: [{ opId: queued.opId, serverMerged: true, record: record(id, 3, 'desktop + phone') }],
+          hasOtherChanges: true,
+        })
+      }
+      const cursor = Number(new URL(url).searchParams.get('cursor'))
+      cursors.push(cursor)
+      if (cursor < 4) return json({ records: [record(id, 4, 'later edit')], cursor: 4, more: true })
+      return json({ records: [record('other-note', 5)], cursor: 5, more: false })
+    })
+    await engine.run()
+    expect((await db.records.get(id))?.value.title).toBe('phone')
+    expect((await db.records.get('other-note'))?.version).toBe(5)
+    await engine.run()
+    expect(operations).toEqual([queued.opId, queued.opId])
+    expect(cursors).toEqual([1, 4, 1, 4])
+    expect(await db.records.get(id)).toMatchObject({ dirty: 0, version: 4, value: { title: 'later edit' } })
+    expect((await db.meta.get('cursor'))?.value).toBe(5)
+    expect(states.at(-1)?.status).toBe('synced')
+  })
+
   it('pushes folders before notes, authenticates, uploads attachments after note acknowledgement and consumes all pull pages', async () => {
     const { db, states, engine } = setup()
     await save(db, 'a-note', 'note', { title: 'offline note', folderId: 'z-folder' })

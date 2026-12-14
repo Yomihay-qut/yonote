@@ -139,6 +139,7 @@
     "partialSynced": "本机更改已保存，正在继续同步…",
     "allSynced": "所有更改已同步",
     "retryLater": "同步稍后重试",
+    "invalidReceipt": "同步响应异常，已保留本地修改，稍后重试",
     "serverRequestFailed": "服务器请求失败（{{status}}）",
     "httpsRequired": "服务器请使用 HTTPS 地址",
     "homeUrlRequired": "请填写服务器首页地址"
@@ -515,6 +516,8 @@
     "keyLimit30": "最多可创建 30 个接入密钥",
     "keyNameLen": "密钥名称需为 1–80 字符",
     "keywordTooLong": "关键词过长",
+    "invalidQuery": "搜索关键词包含无效字符",
+    "operationIdReused": "改动 ID 已用于其他记录",
     "titleTooLong": "标题最多 500 字",
     "folderNameRequired": "请填写文件夹名称"
   }
