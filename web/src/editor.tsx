@@ -1,12 +1,12 @@
 import { Capacitor } from '@capacitor/core'
-import { useEditor, EditorContent, useEditorState, type Editor, type JSONContent } from '@tiptap/react'
+import { EditorContent, useEditorState, type Editor } from '@tiptap/react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import i18n from './i18n'
-import { BufferedSave } from './buffered-save'
+import { useNoteDraft } from './use-note-draft'
+import { useEditorViewport } from './use-editor-viewport'
 import { FluidPopover } from './FluidPopover'
 import { FolderPicker } from './ChoiceMenu'
-import { bindSelectionSafeInput, hideKeyboard, showKeyboard, useInputDock } from './input-motion'
+import { hideKeyboard } from './input-motion'
 import { useMediaQuery } from './interaction'
 import { registerBackHandler } from './native'
 import { motionEnabled } from './motion'
@@ -38,21 +38,12 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
-import { editorExtensions, searchKey } from './editor-extensions'
+import { searchKey } from './editor-extensions'
 import { StylePanel, lineSpacings, PAPER_LABEL_KEYS, type ColorTray, type LineSpacingKey } from './StylePanel'
-import {
-  collectAttachmentSizes,
-  hasLossyRichFormatting,
-  parseMarkdownToDocJSON,
-  serializeDocToMarkdown,
-} from './markdown'
-import { addFile } from './media'
 import { normalizePaperToken, paperOptionFor } from './palette'
-import { canonicalJSON, countChars, emptyDoc, type NoteDB } from './store'
-import { noteClipboard } from './paste'
-import { bindSelectionScroll } from './selection-scroll'
+import { countChars, type NoteDB } from './store'
 import { IconButton, Modal, SearchField, type ModalHandle } from './ui'
-import type { Doc, LocalRecord, Value } from './types'
+import type { LocalRecord, Value } from './types'
 
 function revealMatch(editor: Editor, scroll: HTMLElement | null) {
   const hit = editor.view.dom.querySelector('.search-hit-current')
@@ -93,8 +84,7 @@ export function NoteEditor({
   const { t, i18n: i18nInst } = useTranslation()
   const activeLocale = i18nInst.resolvedLanguage || i18nInst.language
   const touch = useMediaQuery('(pointer: coarse)')
-  const [styleOpen, setStyle] = useState(false),
-    [colorTray, setColorTray] = useState<ColorTray>(null),
+  const [colorTray, setColorTray] = useState<ColorTray>(null),
     [lineSpacing, setLineSpacing] = useState<LineSpacingKey>(() => {
       const saved = localStorage.getItem('yonote:lineSpacing')
       return lineSpacings.some((s) => s.key === saved) ? (saved as LineSpacingKey) : 'normal'
@@ -104,25 +94,22 @@ export function NoteEditor({
     [findOpen, setFindOpen] = useState(false),
     [exportOpen, setExport] = useState(false),
     [exportKeepPaper, setExportKeepPaper] = useState(true),
-    [original, setOriginal] = useState(false),
-    [sourceMode, setSourceMode] = useState(false),
-    [sourceText, setSourceText] = useState(''),
-    [sourceLossy, setSourceLossy] = useState(false)
-  const section = useRef<HTMLElement>(null)
+    [original, setOriginal] = useState(false)
   const editorMenu = useRef<HTMLButtonElement>(null)
   const editorMenuId = useId()
   const findInput = useRef<HTMLInputElement>(null)
-  const sourceTextareaRef = useRef<HTMLTextAreaElement>(null)
-  const modeScroll = useRef<number | null>(null)
-  const sourceModeRef = useRef(false)
-  sourceModeRef.current = sourceMode
-  const sourceTextRef = useRef(sourceText)
-  sourceTextRef.current = sourceText
-  const sourceDirtyRef = useRef(false)
-  const sourceAttachmentSizesRef = useRef<Map<string, number>>(new Map())
   const exportDialog = useRef<ModalHandle>(null)
-  const styleMounted = useInputDock(styleOpen, section)
-  const restoreKeyboard = useRef(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+
+  const { editor, writer, title, changeTitle, source, changeSource, toggleSource, insertFiles } =
+    useNoteDraft({ record, db, onUpdate, notify, original, scrollRef })
+  const sourceMode = source !== null
+  const {
+    section, surface, sourceTextareaRef, titleInputRef, scrollJump, saveScroll,
+    styleMounted, styleOpen, closeStyle, toggleStyle, scrollHandlers,
+  } = useEditorViewport(editor, scrollRef, source?.text, touch)
+
   function closeFind() {
     setFindOpen(false)
     requestAnimationFrame(() => editorMenu.current?.focus({ preventScroll: true }))
@@ -131,13 +118,6 @@ export function NoteEditor({
     if (findOpen) findInput.current?.focus({ preventScroll: true })
   }, [findOpen])
   useEffect(() => {
-    setSourceMode(false)
-    sourceModeRef.current = false
-    sourceDirtyRef.current = false
-    setSourceText('')
-    setSourceLossy(false)
-  }, [record.id])
-  useEffect(() => {
     return registerBackHandler('editor', () => {
       if (styleOpen) closeStyle()
       else if (findOpen) closeFind()
@@ -145,172 +125,11 @@ export function NoteEditor({
       return true
     }, section.current ?? undefined)
   }, [findOpen, styleOpen])
-  const [title, setTitle] = useState(record.value.title || '')
-  const titleRef = useRef(title)
-  const titleInputRef = useRef<HTMLInputElement>(null)
-  const composing = useRef(false)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const updateRef = useRef(onUpdate)
-  updateRef.current = onUpdate
-  const contentRef = useRef<string | null>(null)
-  const lastContentObjRef = useRef(record.value.content)
-  const lastUpdate = useRef(0)
-  const surface = useRef<HTMLDivElement>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const scrollPointerDown = useRef<{ x: number; y: number; insideProse: boolean } | null>(null)
-  const [scrollJump, setScrollJump] = useState({ top: false, bottom: false })
-  const editorRef = useRef<Editor | null>(null)
-  const recordRef = useRef(record)
-  recordRef.current = record
-  const baseVersion = useRef(record.version)
-  const writer = useMemo(
-    () =>
-      new BufferedSave(
-        async () => {
-          const current = editorRef.current
-          if (!current || current.isDestroyed) return
-          if (sourceModeRef.current && sourceDirtyRef.current) {
-            const parsed = parseMarkdownToDocJSON(sourceTextRef.current, sourceAttachmentSizesRef.current) as Doc
-            current.commands.setContent(parsed, { emitUpdate: false })
-            sourceDirtyRef.current = false
-          }
-          const content = current.getJSON() as Doc
-          lastUpdate.current = Date.now()
-          lastContentObjRef.current = content
-          contentRef.current = null
-          await updateRef.current({
-            title: titleRef.current,
-            content,
-            plainText: current.getText({ blockSeparator: '\n' }),
-          }, baseVersion.current)
-        },
-        (error) => notify(i18n.t('common.saveFailedKeepPage', { message: error instanceof Error ? error.message : String(error) })),
-      ),
-    [record.id],
-  )
-  const scheduleSave = () => {
-    if (!writer.hasPending && !composing.current) {
-      baseVersion.current = Math.max(baseVersion.current, recordRef.current.version)
-    }
-    writer.schedule()
-  }
-  useEffect(
-    () => () => {
-      if (composing.current) writer.schedule()
-      void writer.dispose().catch(() => {})
-    },
-    [writer],
-  )
-  const extensions = useMemo(() => [...editorExtensions, noteClipboard(() => scrollRef.current)], [])
-  const editor = useEditor(
-    {
-      extensions,
-      content: record.value.content || emptyDoc,
-      shouldRerenderOnTransaction: false,
-      editorProps: {
-        attributes: { class: 'note-body', 'aria-label': i18n.t('editor.bodyAria'), spellcheck: 'false' },
-        handleDOMEvents: {
-          compositionstart() {
-            if (!writer.hasPending) {
-              baseVersion.current = Math.max(baseVersion.current, recordRef.current.version)
-            }
-            composing.current = true
-            return false
-          },
-          compositionend() {
-            composing.current = false
-            queueMicrotask(() => {
-              if (editor && !editor.isDestroyed) writer.schedule()
-            })
-            return false
-          },
-          paste(_view, event) {
-            const files = Array.from(event.clipboardData?.files || [])
-            if (files.length) {
-              event.preventDefault()
-              void insertFiles(files)
-              return true
-            }
-            return false
-          },
-          drop(_view, event) {
-            const files = Array.from(event.dataTransfer?.files || [])
-            if (files.length) {
-              event.preventDefault()
-              void insertFiles(files)
-              return true
-            }
-            return false
-          },
-        },
-      },
-      onUpdate: ({ editor }) => {
-        if (!composing.current) scheduleSave()
-      },
-    },
-    [record.id],
-  )
-  editorRef.current = editor
-  useLayoutEffect(() => {
-    const el = sourceTextareaRef.current
-    const scroll = scrollRef.current
-    if (!sourceMode || !el || !scroll) return
-    // Measuring an auto-height textarea temporarily collapses the scroll range.
-    const top = scroll.scrollTop
-    const atEnd = el.selectionStart === el.value.length && top > 0 &&
-      scroll.scrollHeight - scroll.clientHeight - top <= 32
-    el.style.height = 'auto'
-    el.style.height = Math.max(260, el.scrollHeight) + 'px'
-    scroll.scrollTop = atEnd ? scroll.scrollHeight : top
-  }, [sourceMode, sourceText])
-  useLayoutEffect(() => {
-    const ratio = modeScroll.current
-    const scroll = scrollRef.current
-    if (ratio === null || !scroll || !editor || editor.isDestroyed) return
-    modeScroll.current = null
-    const el = sourceTextareaRef.current
-    if (el && ratio === 1) el.setSelectionRange(el.value.length, el.value.length)
-    if (!touch) {
-      if (el) el.focus({ preventScroll: true })
-      else editor.view.focus()
-    }
-    // The dock, soft keyboard and images can finish resizing after the toggle.
-    const restore = () => {
-      scroll.scrollTop = ratio * Math.max(0, scroll.scrollHeight - scroll.clientHeight)
-    }
-    restore()
-    const resize = new ResizeObserver(restore)
-    resize.observe(scroll)
-    if (surface.current) resize.observe(surface.current)
-    const pane = section.current!
-    const events = ['pointerdown', 'touchstart', 'wheel', 'keydown', 'beforeinput']
-    const stop = () => {
-      resize.disconnect()
-      clearTimeout(timer)
-      for (const event of events) pane.removeEventListener(event, stop, true)
-    }
-    const timer = setTimeout(stop, 500)
-    for (const event of events) pane.addEventListener(event, stop, { capture: true, passive: true })
-    return stop
-  }, [sourceMode, editor, touch])
   useEffect(() => {
     if (!editor || editor.isDestroyed) return
     editor.view.dom.setAttribute('aria-label', t('editor.bodyAria'))
     editor.view.dispatch(editor.state.tr.setMeta('i18n', activeLocale))
   }, [editor, activeLocale, t])
-  useEffect(() => {
-    if (!editor || editor.isDestroyed) return
-    return bindSelectionSafeInput(editor.view.dom)
-  }, [editor])
-  useEffect(() => {
-    if (!touch || !editor || editor.isDestroyed || sourceMode || !scrollRef.current) return
-    return bindSelectionScroll(editor, scrollRef.current)
-  }, [editor, sourceMode, touch])
-  useEffect(() => {
-    const el = titleInputRef.current
-    if (!el) return
-    return bindSelectionSafeInput(el)
-  }, [record.id])
   const state = useEditorState({
     editor,
     selector: (ctx) => {
@@ -332,118 +151,6 @@ export function NoteEditor({
     },
   })
   const wordCount = useMemo(() => countChars(record.value.plainText || ''), [record.value.plainText])
-  // Keep baseVersion in sync with our own acknowledged sync receipts even while typing/composing,
-  // preventing single-tab self-conflicts when an in-flight save returns a newer version.
-  useEffect(() => {
-    if (!editor || editor.isDestroyed) return
-    const prevBase = baseVersion.current
-    if (record.ownAckedVersion && record.ownAckedVersion > baseVersion.current) {
-      baseVersion.current = record.ownAckedVersion
-    }
-    if (record.dirty || composing.current || writer.hasPending) return
-    const versionAdvanced = record.version > prevBase
-    if (record.version > baseVersion.current) {
-      baseVersion.current = record.version
-    }
-    if (
-      record.value.content !== lastContentObjRef.current &&
-      (versionAdvanced || Date.now() - lastUpdate.current > 500)
-    ) {
-      const next = canonicalJSON(record.value.content || emptyDoc)
-      const prev = contentRef.current ?? canonicalJSON(editor.getJSON())
-      contentRef.current = next
-      lastContentObjRef.current = record.value.content
-      if (next !== prev) {
-        const scroller = scrollRef.current
-        const savedScroll = scroller?.scrollTop ?? 0
-        const { from, to } = editor.state.selection
-        editor.commands.setContent(record.value.content || emptyDoc, { emitUpdate: false })
-        const maxPos = editor.state.doc.content.size
-        try {
-          editor.commands.setTextSelection({
-            from: Math.min(from, maxPos),
-            to: Math.min(to, maxPos),
-          })
-        } catch {
-          // Ignore if previous offset is no longer valid in the remote document.
-        }
-        if (scroller) scroller.scrollTop = savedScroll
-        if (sourceModeRef.current && !sourceDirtyRef.current) {
-          const syncedDoc = editor.getJSON()
-          sourceAttachmentSizesRef.current = collectAttachmentSizes(syncedDoc)
-          setSourceLossy(hasLossyRichFormatting(syncedDoc))
-          const md = serializeDocToMarkdown(syncedDoc)
-          sourceTextRef.current = md
-          setSourceText(md)
-        }
-      }
-    }
-    if (record.value.title !== titleRef.current) {
-      setTitle(record.value.title || '')
-      titleRef.current = record.value.title || ''
-    }
-  }, [record.rev, record.version, record.ownAckedVersion, record.dirty, editor])
-  useEffect(() => {
-    const viewport = window.visualViewport
-    if (!viewport) return
-    let prevHeight = viewport.height
-    let raf1 = 0
-    let raf2 = 0
-    const onResize = () => {
-      const nextHeight = viewport.height
-      const shrank = prevHeight - nextHeight > 80
-      prevHeight = nextHeight
-      if (!shrank) return
-      if (!editor || editor.isDestroyed || !editor.isFocused || !editor.state.selection.empty) return
-      cancelAnimationFrame(raf1)
-      cancelAnimationFrame(raf2)
-      raf1 = requestAnimationFrame(() => {
-        raf2 = requestAnimationFrame(() => {
-          const scroller = scrollRef.current
-          if (!scroller || editor.isDestroyed || !editor.isFocused) return
-          try {
-            const coords = editor.view.coordsAtPos(editor.state.selection.head)
-            const bounds = scroller.getBoundingClientRect()
-            if (coords.bottom > bounds.bottom - 20) {
-              scroller.scrollTop += coords.bottom - bounds.bottom + 28
-            }
-          } catch {}
-        })
-      })
-    }
-    viewport.addEventListener('resize', onResize)
-    return () => {
-      viewport.removeEventListener('resize', onResize)
-      cancelAnimationFrame(raf1)
-      cancelAnimationFrame(raf2)
-    }
-  }, [editor])
-  useEffect(() => {
-    const scroller = scrollRef.current
-    const paper = surface.current
-    if (!scroller) return
-    let raf = 0
-    const measure = () => {
-      raf = 0
-      const scrollable = scroller.scrollHeight > scroller.clientHeight + 360
-      const top = scrollable && scroller.scrollTop > 180
-      const bottom = scrollable && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 180
-      setScrollJump((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }))
-    }
-    const schedule = () => {
-      if (!raf) raf = requestAnimationFrame(measure)
-    }
-    measure()
-    scroller.addEventListener('scroll', schedule, { passive: true })
-    const ro = new ResizeObserver(schedule)
-    ro.observe(scroller)
-    if (paper) ro.observe(paper)
-    return () => {
-      cancelAnimationFrame(raf)
-      scroller.removeEventListener('scroll', schedule)
-      ro.disconnect()
-    }
-  }, [record.id])
   useEffect(() => {
     if (!editor) return
     const query = findOpen ? find.trim() : ''
@@ -459,83 +166,13 @@ export function NoteEditor({
     editor.view.dispatch(editor.state.tr.setMeta(searchKey, { index: (search.index + count + direction) % count }))
     revealMatch(editor, scrollRef.current)
   }
-  async function insertFiles(files: File[]) {
-    if (!editor || editor.isDestroyed) return
-    const nodes: JSONContent[] = []
-    try {
-      for (const file of files) {
-        const a = await addFile(db, record.id, file, original)
-        nodes.push(
-          a.mime.startsWith('image/') && a.mime !== 'image/svg+xml'
-            ? { type: 'image', attrs: { attachmentId: a.id, alt: a.name } }
-            : { type: 'attachment', attrs: { attachmentId: a.id, name: a.name, size: a.size } },
-        )
-      }
-    } catch (e) {
-      notify((e as Error).message)
-    }
-    if (!nodes.length || editor.isDestroyed) return
-    try {
-      // Inserting a block can select it, so replace the selection only once for the whole batch.
-      editor.chain().focus().insertContent(nodes).run()
-      await writer.flush()
-    } catch (e) {
-      notify((e as Error).message)
-    }
-  }
-  function closeStyle(resumeKeyboard = true) {
-    if (!styleOpen) return
-    setStyle(false)
-    const resume = resumeKeyboard && restoreKeyboard.current
-    restoreKeyboard.current = false
-    if (resume) {
-      editor?.view.dom.removeAttribute('inputmode')
-      editor?.commands.focus(undefined, { scrollIntoView: false })
-      showKeyboard()
-    }
-  }
-  const toggleStyle = () => {
-    if (sourceMode) return
-    if (styleOpen) {
-      closeStyle()
-    } else {
-      restoreKeyboard.current = !!editor?.isFocused
-      setStyle(true)
-      void hideKeyboard()
-    }
-  }
-  const syncSourceToEditor = () => {
-    if (!editor || editor.isDestroyed || !sourceDirtyRef.current) return false
-    const parsed = parseMarkdownToDocJSON(sourceTextRef.current, sourceAttachmentSizesRef.current) as Doc
-    editor.commands.setContent(parsed, { emitUpdate: false })
-    sourceDirtyRef.current = false
-    scheduleSave()
-    return true
-  }
   const toggleSourceMode = () => {
     if (!editor || editor.isDestroyed) return
-    const scroll = scrollRef.current
-    if (scroll) {
-      const max = scroll.scrollHeight - scroll.clientHeight
-      const top = Math.max(0, scroll.scrollTop)
-      modeScroll.current = max <= 0 || top === 0 ? 0 : max - top <= 32 ? 1 : top / max
-    }
+    saveScroll()
     closeStyle(false)
     setMenu(false)
-    if (!sourceMode) {
-      setFindOpen(false)
-      const doc = editor.getJSON()
-      sourceAttachmentSizesRef.current = collectAttachmentSizes(doc)
-      setSourceLossy(hasLossyRichFormatting(doc))
-      const md = serializeDocToMarkdown(doc)
-      sourceTextRef.current = md
-      sourceDirtyRef.current = false
-      setSourceText(md)
-      setSourceMode(true)
-    } else {
-      syncSourceToEditor()
-      setSourceMode(false)
-    }
+    setFindOpen(false)
+    toggleSource()
   }
   const paper = normalizePaperToken(record.value.bgColor)
   const paperMeta = paperOptionFor(paper)
@@ -692,45 +329,7 @@ export function NoteEditor({
         ref={scrollRef}
         className="editor-scroll"
         data-motion-scroll=""
-        onPointerDown={(e) => {
-          if (e.button !== 0) {
-            scrollPointerDown.current = null
-            return
-          }
-          scrollPointerDown.current = {
-            x: e.clientX,
-            y: e.clientY,
-            insideProse: !!(e.target as HTMLElement).closest('.tiptap'),
-          }
-        }}
-        onClick={(e) => {
-          const down = scrollPointerDown.current
-          scrollPointerDown.current = null
-          if (e.target !== e.currentTarget && e.target !== surface.current) return
-          if (!down || down.insideProse || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return
-          const sel = window.getSelection()
-          if (sel && !sel.isCollapsed) return
-          if (sourceModeRef.current) {
-            sourceTextareaRef.current?.focus({ preventScroll: true })
-            return
-          }
-          if (!editor || editor.isDestroyed) return
-          const prose = editor.view.dom
-          const proseRect = prose.getBoundingClientRect()
-          if (e.clientY < proseRect.top) return
-          const contentBottom = prose.lastElementChild?.getBoundingClientRect().bottom ?? proseRect.top
-          if (e.clientY >= contentBottom) {
-            prose.removeAttribute('inputmode')
-            editor.commands.focus('end')
-            return
-          }
-          const clampedX = Math.max(proseRect.left + 2, Math.min(e.clientX, proseRect.right - 2))
-          const hit = editor.view.posAtCoords({ left: clampedX, top: e.clientY })
-          if (hit) {
-            prose.removeAttribute('inputmode')
-            editor.commands.focus(hit.pos, { scrollIntoView: false })
-          }
-        }}
+        {...scrollHandlers}
       >
         <article
           ref={surface}
@@ -748,11 +347,7 @@ export function NoteEditor({
             placeholder={t('editor.titlePlaceholder')}
             value={title}
             maxLength={500}
-            onChange={(e) => {
-              setTitle(e.target.value)
-              titleRef.current = e.target.value
-              scheduleSave()
-            }}
+            onChange={(e) => changeTitle(e.target.value)}
           />
           <div className="note-meta">
             <FolderPicker label={t('editor.folderAria')} folders={folders} value={record.value.folderId || ''}
@@ -777,21 +372,15 @@ export function NoteEditor({
           >
             {sourceMode && (
               <div className="source-editor-wrap">
-                {sourceLossy && <div className="source-hint">{t('editor.sourceModeHint')}</div>}
+                {source.lossy && <div className="source-hint">{t('editor.sourceModeHint')}</div>}
                 <textarea
                   ref={sourceTextareaRef}
                   className="source-editor"
                   aria-label={t('editor.sourceMode')}
                   placeholder={t('editor.sourcePlaceholder')}
                   spellCheck={false}
-                  value={sourceText}
-                  onChange={(e) => {
-                    const val = e.target.value
-                    setSourceText(val)
-                    sourceTextRef.current = val
-                    sourceDirtyRef.current = true
-                    scheduleSave()
-                  }}
+                  value={source.text}
+                  onChange={(e) => changeSource(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
                       e.preventDefault()
@@ -799,10 +388,7 @@ export function NoteEditor({
                       const start = el.selectionStart
                       const end = el.selectionEnd
                       const next = el.value.slice(0, start) + '  ' + el.value.slice(end)
-                      setSourceText(next)
-                      sourceTextRef.current = next
-                      sourceDirtyRef.current = true
-                      scheduleSave()
+                      changeSource(next)
                       requestAnimationFrame(() => {
                         el.selectionStart = el.selectionEnd = start + 2
                       })
@@ -928,7 +514,6 @@ export function NoteEditor({
           <IconButton
             label={t('editor.exportNote')}
             onClick={() => {
-              syncSourceToEditor()
               setExport(true)
             }}
           >

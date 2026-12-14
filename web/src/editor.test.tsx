@@ -6,7 +6,9 @@ import { expect, it, vi } from 'vitest'
 import { NoteEditor } from './editor'
 import i18n from './i18n'
 import PublicNote from './PublicNote'
-import { emptyDoc, NoteDB, save } from './store'
+import { emptyDoc, NoteDB, save, textDoc } from './store'
+import { flushEdits } from './buffered-save'
+import type { LocalRecord } from './types'
 
 it('saves photos in order and removes only the selected image with Backspace', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -168,6 +170,56 @@ it('keeps a single toggle and preserves scroll progress across source and previe
     scroll.scrollTop = 0
     await act(async () => preview.click())
     expect(scroll.scrollTop).toBe(0)
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+    await db.delete()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('protects a buffered source edit, then displays the authoritative merged body before the next save', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const db = new NoteDB('editor-merge-' + crypto.randomUUID())
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  const update = vi.fn(async () => {})
+  const render = async (record: LocalRecord) => act(async () => {
+    root.render(
+      <NoteEditor record={record} db={db} connected folders={[]} onUpdate={update}
+        onBack={() => {}} onDelete={() => {}} onHistory={() => {}} onShare={() => {}} notify={() => {}} />
+    )
+  })
+  const snapshot = (version: number, text: string): LocalRecord => ({
+    id: 'merge-note', kind: 'note', version, rev: version, dirty: 0,
+    updatedAt: new Date().toISOString(), deletedAt: null,
+    value: { title: 'Title', plainText: text, content: textDoc(text) },
+  })
+  try {
+    await render(snapshot(3, 'start'))
+    const toggle = container.querySelector<HTMLButtonElement>('.editor-actions > button')!
+    await act(async () => toggle.click())
+    const input = container.querySelector<HTMLTextAreaElement>('.source-editor')!
+    const typeSource = async (text: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await typeSource('phone')
+    await render(snapshot(4, 'desktop'))
+    expect(input.value).toBe('phone')
+    await act(async () => flushEdits())
+    expect(update).toHaveBeenLastCalledWith(expect.objectContaining({ plainText: 'phone' }), 3)
+
+    await render(snapshot(5, 'desktop\nphone'))
+    expect(input.value).toContain('desktop')
+    expect(input.value).toContain('phone')
+    await typeSource('desktop\n\n**phone again**')
+    await act(async () => toggle.click())
+    await act(async () => flushEdits())
+    expect(container.querySelector('.tiptap strong')?.textContent).toBe('phone again')
+    expect(update).toHaveBeenLastCalledWith(expect.objectContaining({ plainText: 'desktop\nphone again' }), 5)
+    expect(update).toHaveBeenCalledTimes(2)
   } finally {
     await act(async () => root.unmount())
     container.remove()

@@ -1,3 +1,4 @@
+import type { EditorView } from '@tiptap/pm/view'
 import type { Editor } from '@tiptap/core'
 import { TextSelection, type Transaction } from '@tiptap/pm/state'
 
@@ -125,5 +126,21 @@ export function bindSelectionScroll(editor: Editor, scroll: HTMLElement) {
     scroll.removeEventListener('touchend', stop)
     scroll.removeEventListener('touchcancel', stop)
     dom.removeEventListener('blur', stop)
+  }
+}
+
+// The same padding protects the caret after a large paste and a keyboard resize.
+export function revealCaret(view: EditorView, scroller: HTMLElement | null) {
+  if (view.isDestroyed || !scroller || !view.state.selection.empty || !view.dom.getClientRects().length) return
+  try {
+    const coords = view.coordsAtPos(view.state.selection.head)
+    const bounds = scroller.getBoundingClientRect()
+    if (coords.bottom > bounds.bottom - 24) {
+      scroller.scrollTop += coords.bottom - bounds.bottom + 36
+    } else if (coords.top < bounds.top + 12) {
+      scroller.scrollTop += coords.top - bounds.top - 12
+    }
+  } catch {
+    // The node may be detached while ProseMirror updates the document.
   }
 }

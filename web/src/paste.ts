@@ -1,3 +1,4 @@
+import { revealCaret } from './selection-scroll'
 import { Extension } from '@tiptap/core'
 import { Plugin } from '@tiptap/pm/state'
 import { DOMParser as ProseMirrorDOMParser, Fragment, Slice, type Mark, type ParseOptions, type Node as ProseMirrorNode, type Schema } from '@tiptap/pm/model'
@@ -326,25 +327,6 @@ export function measureSlice(slice: Slice): { chars: number; blocks: number } {
   return { chars, blocks }
 }
 
-function scheduleRevealCursor(view: EditorView, scroller: HTMLElement | null): void {
-  requestAnimationFrame(() => {
-    if (view.isDestroyed) return
-    if (!scroller) return
-    try {
-      const coords = view.coordsAtPos(view.state.selection.head)
-      const bounds = scroller.getBoundingClientRect()
-      if (coords.bottom > bounds.bottom - 24) {
-        scroller.scrollTop += coords.bottom - bounds.bottom + 36
-      } else if (coords.top < bounds.top + 12) {
-        scroller.scrollTop += coords.top - bounds.top - 12
-      }
-    } catch {
-      // Ignore transient coordinate errors while view layout settles.
-    }
-  })
-}
-
-
 // Clean the detached DOM that ProseMirror already parsed. Internal slices carry their own open depths.
 class ExternalHTMLParser extends ProseMirrorDOMParser {
   override parseSlice(dom: Node, options?: ParseOptions) {
@@ -447,7 +429,7 @@ function clipboardPlugin(schema: Schema, getScroller: () => HTMLElement | null) 
         // A code paste stays literal. Large pastes skip whole-document paste rules and sync scrolling.
         const tr = view.state.tr.replaceSelection(slice).setMeta('paste', true).setMeta('preventAutolink', true)
         view.dispatch(large ? tr : tr.scrollIntoView())
-        if (large) scheduleRevealCursor(view, getScroller())
+        if (large) requestAnimationFrame(() => revealCaret(view, getScroller()))
         return true
       },
     },
