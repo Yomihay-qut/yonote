@@ -79,14 +79,15 @@ type receipt struct {
 	ServerMerged bool    `json:"serverMerged,omitempty"`
 }
 type compactReceipt struct {
-	OpID      string  `json:"opId"`
-	ID        string  `json:"id"`
-	Version   int64   `json:"version"`
-	UpdatedAt string  `json:"updatedAt"`
-	Unchanged bool    `json:"unchanged,omitempty"`
-	Purged    bool    `json:"purged,omitempty"`
-	Record    *record `json:"record,omitempty"`
-	Conflict  *record `json:"conflict,omitempty"`
+	ServerMerged bool    `json:"serverMerged,omitempty"`
+	OpID         string  `json:"opId"`
+	ID           string  `json:"id"`
+	Version      int64   `json:"version"`
+	UpdatedAt    string  `json:"updatedAt"`
+	Unchanged    bool    `json:"unchanged,omitempty"`
+	Purged       bool    `json:"purged,omitempty"`
+	Record       *record `json:"record,omitempty"`
+	Conflict     *record `json:"conflict,omitempty"`
 }
 type apiError struct {
 	status int
@@ -907,6 +908,27 @@ func resolveCausalBase(tx *sql.Tx, uid, recordID string, base int64, prevOpIDs [
 	return effectiveBase, ancestor
 }
 
+// A replay can acknowledge an older version of a note that another device has
+// since edited. Only skip the pull if every change is covered by a receipt.
+func hasUnsentChanges(tx *sql.Tx, uid string, cursor int64, sent map[string]int64) (bool, error) {
+	rows, err := tx.Query("SELECT id,version FROM records WHERE user_id=? AND version>? LIMIT ?", uid, cursor, len(sent)+1)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var version int64
+		if err := rows.Scan(&id, &version); err != nil {
+			return false, err
+		}
+		if sent[id] != version {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 // Mutations, receipts, conflict copies, history, search index and change cursors commit atomically.
 func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 	var in struct {
@@ -929,16 +951,16 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 	defer tx.Rollback()
 	out := []receipt{}
 	compactOut := []compactReceipt{}
-	pushedIDs := map[string]bool{}
+	sent := map[string]int64{}
 	var maxPushedVersion int64
 	trackReceipt := func(rr receipt, serverAltered bool) {
 		out = append(out, rr)
-		pushedIDs[rr.Record.ID] = true
+		sent[rr.Record.ID] = rr.Record.Version
 		if rr.Record.Version > maxPushedVersion {
 			maxPushedVersion = rr.Record.Version
 		}
 		if rr.Conflict != nil {
-			pushedIDs[rr.Conflict.ID] = true
+			sent[rr.Conflict.ID] = rr.Conflict.Version
 			if rr.Conflict.Version > maxPushedVersion {
 				maxPushedVersion = rr.Conflict.Version
 			}
@@ -946,13 +968,14 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 		if in.Compact {
 			purged := boolValue(rr.Record.Value, "purged")
 			cr := compactReceipt{
-				OpID:      rr.OpID,
-				ID:        rr.Record.ID,
-				Version:   rr.Record.Version,
-				UpdatedAt: rr.Record.UpdatedAt,
-				Unchanged: rr.Unchanged,
-				Purged:    purged,
-				Conflict:  rr.Conflict,
+				ServerMerged: rr.ServerMerged,
+				OpID:         rr.OpID,
+				ID:           rr.Record.ID,
+				Version:      rr.Record.Version,
+				UpdatedAt:    rr.Record.UpdatedAt,
+				Unchanged:    rr.Unchanged,
+				Purged:       purged,
+				Conflict:     rr.Conflict,
 			}
 			if purged || serverAltered {
 				rec := rr.Record
@@ -966,11 +989,22 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 			return bad("改动 ID 无效")
 		}
 		var cached string
-		if tx.QueryRow("SELECT response FROM receipts WHERE user_id=? AND op_id=?", u.ID, m.OpID).Scan(&cached) == nil {
+		err := tx.QueryRow("SELECT response FROM receipts WHERE user_id=? AND op_id=?", u.ID, m.OpID).Scan(&cached)
+		if err == nil {
 			var v receipt
-			json.Unmarshal([]byte(cached), &v)
-			trackReceipt(v, boolValue(v.Record.Value, "purged"))
+			if err := json.Unmarshal([]byte(cached), &v); err != nil {
+				return err
+			}
+			if v.Record.ID != m.Record.ID {
+				return bad("改动 ID 已用于其他记录")
+			}
+			// Older receipts don't say which fields were rewritten. Return the
+			// stored body on retries, including merges and folder normalization.
+			trackReceipt(v, true)
 			continue
+		}
+		if err != sql.ErrNoRows {
+			return err
 		}
 		origFolder := stringValue(m.Record.Value, "folderId")
 		if e = validRecord(tx, u.ID, m.Record); e != nil {
@@ -1081,21 +1115,10 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 	var nextCursor *int64
 	var hasOtherChanges *bool
 	if in.Cursor != nil {
-		args := []any{u.ID, *in.Cursor}
-		query := "SELECT count(*) FROM records WHERE user_id=? AND version>?"
-		if len(pushedIDs) > 0 {
-			placeholders := make([]string, 0, len(pushedIDs))
-			for id := range pushedIDs {
-				placeholders = append(placeholders, "?")
-				args = append(args, id)
-			}
-			query += " AND id NOT IN (" + strings.Join(placeholders, ",") + ")"
+		hasOther, err := hasUnsentChanges(tx, u.ID, *in.Cursor, sent)
+		if err != nil {
+			return err
 		}
-		var otherCount int
-		if e = tx.QueryRow(query, args...).Scan(&otherCount); e != nil {
-			return e
-		}
-		hasOther := otherCount > 0
 		hasOtherChanges = &hasOther
 		if !hasOther {
 			nc := *in.Cursor

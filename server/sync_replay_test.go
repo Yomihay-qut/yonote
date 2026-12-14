@@ -1,0 +1,59 @@
+package main
+
+import "testing"
+
+type compactResult struct {
+	Receipts        []compactReceipt
+	HasOtherChanges bool
+	NextCursor      *int64
+}
+
+func (c *testClient) compactPush(cursor int64, changes ...mutation) compactResult {
+	c.t.Helper()
+	var result compactResult
+	mustJSON(c.t, c.request("POST", "/api/sync", map[string]any{
+		"compact": true, "cursor": cursor, "mutations": changes,
+	}), 200, &result)
+	if len(result.Receipts) != len(changes) {
+		c.t.Fatal("missing receipt")
+	}
+	return result
+}
+
+func TestCompactReplayPreservesMergedBody(t *testing.T) {
+	c := newTestClient(t)
+	doc := func(first, last string) record {
+		return richNote("replay-note", "test", []any{paraBlock(first), paraBlock("middle"), paraBlock(last)})
+	}
+	base := c.push(doc("one", "three"), 0).Record.Version
+	c.push(doc("desktop", "three"), base)
+	op := mutation{OpID: randomID(), Base: base, Record: doc("one", "phone")}
+	lost := c.compactPush(base, op).Receipts[0]
+	if lost.Record == nil || lost.Conflict != nil || lost.Record.Value["plainText"] != "desktop\nmiddle\nphone" {
+		t.Fatal("expected an automatic merge")
+	}
+	retry := c.compactPush(base, op).Receipts[0]
+	if retry.Record == nil || !jsonEqual(retry.Record, lost.Record) || retry.Version != lost.Version {
+		t.Fatal("retry must return exactly the merged document and version")
+	}
+	// The next phone edit uses the document received in the retry.
+	edited := *retry.Record
+	blocks := edited.Value["content"].(map[string]any)["content"].([]any)
+	blocks[2] = paraBlock("phone again")
+	edited.Value["plainText"] = docPlainText(edited.Value["content"].(map[string]any))
+	next := c.push(edited, retry.Version)
+	if next.Conflict != nil || next.Record.Value["plainText"] != "desktop\nmiddle\nphone again" {
+		t.Fatal("lost a device's edit after retry")
+	}
+}
+
+func TestReplayDoesNotHideLaterEditsToSameID(t *testing.T) {
+	c := newTestClient(t)
+	op := mutation{OpID: randomID(), Record: note("replay-later", "first", "body")}
+	first := c.compactPush(0, op).Receipts[0]
+	c.push(note(op.Record.ID, "later", "body"), first.Version)
+	retry := c.compactPush(0, op, mutation{OpID: randomID(), Record: note("other-note", "title", "text")})
+	if !retry.HasOtherChanges || retry.NextCursor != nil {
+		t.Fatal("a newer version of the replayed note would be skipped by the batch cursor")
+	}
+}
