@@ -29,11 +29,11 @@ func TestCompactReplayPreservesMergedBody(t *testing.T) {
 	c.push(doc("desktop", "three"), base)
 	op := mutation{OpID: randomID(), Base: base, Record: doc("one", "phone")}
 	lost := c.compactPush(base, op).Receipts[0]
-	if lost.Record == nil || lost.Conflict != nil || lost.Record.Value["plainText"] != "desktop\nmiddle\nphone" {
+	if !lost.ServerMerged || lost.Record == nil || lost.Conflict != nil || lost.Record.Value["plainText"] != "desktop\nmiddle\nphone" {
 		t.Fatal("expected an automatic merge")
 	}
 	retry := c.compactPush(base, op).Receipts[0]
-	if retry.Record == nil || !jsonEqual(retry.Record, lost.Record) || retry.Version != lost.Version {
+	if !retry.ServerMerged || retry.Record == nil || !jsonEqual(retry.Record, lost.Record) || retry.Version != lost.Version {
 		t.Fatal("retry must return exactly the merged document and version")
 	}
 	// The next phone edit uses the document received in the retry.
@@ -44,6 +44,24 @@ func TestCompactReplayPreservesMergedBody(t *testing.T) {
 	next := c.push(edited, retry.Version)
 	if next.Conflict != nil || next.Record.Value["plainText"] != "desktop\nmiddle\nphone again" {
 		t.Fatal("lost a device's edit after retry")
+	}
+}
+
+func TestReplayAndInvalidChangeRollBackTheWholeBatch(t *testing.T) {
+	c := newTestClient(t)
+	op := mutation{OpID: randomID(), Record: note("original-id", "one", "text")}
+	c.compactPush(0, op)
+	other := mutation{OpID: randomID(), Record: note("other-record", "two", "body")}
+	op.Record.ID = "different-id"
+	mustJSON(t, c.request("POST", "/api/sync", map[string]any{
+		"mutations": []mutation{other, op}, "compact": true,
+	}), 400, nil)
+	if rows := c.records(); len(rows) != 1 || rows[0].ID != "original-id" {
+		t.Fatal("failed batch partially committed")
+	}
+	c.compactPush(0, other)
+	if len(c.records()) != 2 {
+		t.Fatal("a receipt survived rollback")
 	}
 }
 
