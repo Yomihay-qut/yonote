@@ -1,0 +1,420 @@
+.record-list {
+  overflow: auto;
+  flex: 1;
+  padding: 1px 1px 112px;
+  scrollbar-width: thin;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+}
+.note-card {
+  background: var(--card);
+  border: 1px solid transparent;
+  position: relative;
+  margin-bottom: 11px;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 100px;
+  border-radius: 18px;
+  transition: transform 320ms cubic-bezier(0.22, 1.35, 0.36, 1),
+    border-color 160ms ease,
+    background-color 160ms ease,
+    box-shadow 220ms ease;
+}
+.note-card:hover { background: var(--hover); }
+.note-card.chosen {
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--card));
+}
+.note-card.checked { border-color: var(--accent); }
+.card-main {
+  display: flex;
+  width: 100%;
+  text-align: left;
+  gap: 11px;
+  padding: 16px 14px;
+  min-height: 96px;
+  align-items: flex-start;
+}
+.note-accent {
+  width: 3px;
+  height: 14px;
+  border-radius: 4px;
+  background: var(--accent);
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+.card-copy {
+  flex: 1;
+  min-width: 0;
+  pointer-events: none;
+}
+.card-copy strong {
+  display: block;
+  font-weight: 550;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 1.6;
+  font-size: 14px;
+}
+.card-excerpt {
+  display: block;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-height: 0;
+  margin: 3px 0;
+  line-height: 1.65;
+  color: var(--secondary-text);
+}
+.card-copy small {
+  display: block;
+  letter-spacing: 0.2px;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  margin-top: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--secondary-text);
+}
+.card-indicators {
+  display: flex;
+  color: var(--accent);
+  padding-top: 5px;
+  max-width: 27px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.todo-check {
+  width: 21px;
+  height: 21px;
+  border: 1.3px solid var(--accent);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #242015;
+}
+.select-box {
+  width: 21px;
+  height: 21px;
+  border: 1.3px solid var(--accent);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #242015;
+  border-radius: 6px;
+}
+.is-done,
+.checked .select-box {
+  background: var(--accent);
+}
+.completed .card-copy strong {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.note-card .card-main {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.card-main:active { transform: none; }
+.card-excerpt:empty { display: none; }
+.card-thumbnail {
+  pointer-events: none;
+  width: 58px;
+  height: 58px;
+  display: block;
+  border-radius: 10px;
+  flex: 0 0 auto;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text) 4%, var(--bg));
+  align-self: center;
+  contain: strict;
+}
+.card-thumbnail img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.date-group-label {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
+  margin: 10px 2px 13px;
+  letter-spacing: 0.2px;
+}
+.record-group + .record-group > .date-group-label { margin-top: 24px; }
+.grid-view .group-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.grid-view .note-card {
+  margin: 0;
+  contain-intrinsic-size: auto 176px;
+}
+.grid-view .card-main {
+  flex-direction: column;
+  min-height: 176px;
+  align-items: stretch;
+  padding: 18px 14px 14px;
+  gap: 10px;
+}
+.grid-view .card-copy { flex: 1; }
+.grid-view .card-copy strong {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-right: 8px;
+  font-size: 14px;
+}
+.grid-view .card-excerpt {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+  font-size: 11px;
+  max-height: 74px;
+  margin-top: 9px;
+}
+.grid-view .note-accent {
+  position: absolute;
+  left: 0;
+  top: 20px;
+  height: 20px;
+  border-radius: 0 3px 3px 0;
+}
+.grid-view .card-indicators {
+  position: absolute;
+  right: 7px;
+  top: 7px;
+  padding: 0;
+}
+.grid-view .card-thumbnail {
+  width: 100%;
+  height: 96px;
+  margin-top: 2px;
+  border-radius: 9px;
+}
+.grid-view .select-box {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  background: var(--card);
+  z-index: 1;
+}
+.grid-view .card-copy small { font-size: 9px; }
+.grid-view .card-main:has(.select-box) .card-copy { padding-top: 14px; }
+.sort-handle {
+  display: flex;
+  padding: 9px 2px;
+  margin: -7px -7px -3px 0;
+  touch-action: none;
+  color: var(--muted);
+  cursor: grab;
+}
+:root[data-theme='light'] .note-card { border-color: #00000006; }
+:root[data-theme='light'] .note-card.chosen { border-color: color-mix(in srgb, var(--accent) 42%, transparent); }
+.grid-view .card-main:has(.card-thumbnail) .card-excerpt { display: none; }
+.card-ghost.note-card {
+  contain: layout style;
+  content-visibility: visible;
+  border-radius: 18px;
+  animation: none;
+  will-change: transform, opacity;
+}
+.cards [data-held] { visibility: hidden; }
+.dragged-card.note-card {
+  z-index: 90 !important;
+  box-shadow: 0 14px 38px #0006;
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+}
+.note-card[data-draggable] .card-main { padding-inline-end: 48px; }
+.note-card[data-draggable] .sort-handle {
+  position: absolute;
+  inset: 0 2px 0 auto;
+  width: 44px;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  transform: none;
+}
+.note-card[data-draggable] .sort-handle:focus-visible { outline-offset: -3px; }
+.note-card[data-draggable] .sort-handle svg { pointer-events: none; }
+.cards[data-reordering] {
+  cursor: grabbing;
+  touch-action: none;
+}
+.note-card:active {
+  transform: scale(0.974);
+  transition-duration: 120ms;
+  transition-timing-function: ease-out;
+}
+.note-card[data-pressing] {
+  transform: scale(0.958);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+  transition: transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    border-color 200ms ease,
+    box-shadow 200ms ease;
+}
+.note-card .note-accent {
+  transition: transform 260ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms ease;
+  transform-origin: center;
+}
+.note-card.chosen .note-accent { transform: scaleY(1.35); }
+.todo-check.is-done { animation: check-pop 320ms cubic-bezier(0.22, 1.45, 0.36, 1); }
+.record-window {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+.record-window > .record-list { min-width: 0; }
+.record-list.outgoing-content { background: var(--panel); }
+.record-list .list-view .note-card {
+  border-radius: 15px;
+  margin-bottom: 8px;
+  contain-intrinsic-size: auto 70px;
+}
+.list-view .card-main {
+  min-height: 0;
+  padding: 10px 12px;
+  gap: 10px;
+  align-items: center;
+}
+.list-view .card-copy strong {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.list-view .card-excerpt {
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  margin: 4px 0 0;
+}
+.list-view .note-accent { align-self: flex-start; }
+.list-view .card-thumbnail {
+  width: 48px;
+  height: 48px;
+}
+.list-view .card-indicators { padding: 0; }
+.card-indicators:empty { display: none; }
+:root[data-motion='false'] :is(.todo-check.is-done, .task-status[aria-pressed='true'] span) { animation: none; }
+.list-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 0;
+  animation: list-skeleton-in 180ms ease-out;
+}
+@keyframes list-skeleton-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.list-skeleton-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 14px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--card) 58%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 5%, transparent);
+}
+.list-skeleton-card > span {
+  display: block;
+  height: 12px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  width: 52%;
+}
+.list-skeleton-card > span:last-child {
+  width: 78%;
+  height: 10px;
+  opacity: 0.65;
+}
+
+@media (hover: hover) {
+  .note-card:hover:not(:active):not([data-pressing]) {
+    transform: translateY(-1px);
+    border-color: color-mix(in srgb, var(--text) 12%, var(--line));
+  }
+}
+
+@media (max-width: 700px) {
+  .record-list {
+    padding-bottom: 120px;
+    scrollbar-width: none;
+  }
+  .card-main {
+    gap: 12px;
+    padding: 18px 16px;
+    min-height: 102px;
+  }
+  .note-accent {
+    margin-top: 6px;
+    height: 15px;
+  }
+  .todo-check {
+    width: 24px;
+    height: 24px;
+    margin-top: 2px;
+  }
+  .card-copy strong { font-size: 16px; }
+  .card-excerpt {
+    font-size: 12px;
+    line-height: 1.65;
+  }
+  .note-card {
+    border-radius: 20px;
+    margin-bottom: 12px;
+    contain-intrinsic-size: auto 106px;
+  }
+  .card-thumbnail {
+    width: 62px;
+    height: 62px;
+    border-radius: 11px;
+  }
+  .grid-view .card-main {
+    min-height: 173px;
+    padding: 18px 15px 14px;
+  }
+  .grid-view .card-copy strong { font-size: 15px; }
+  .grid-view .card-excerpt {
+    font-size: 12px;
+    max-height: 80px;
+  }
+  .date-group-label { font-size: 13px; }
+  .card-indicators { padding-top: 5px; }
+  .record-list::-webkit-scrollbar { display: none; }
+  .list-view .card-main { padding: 12px; }
+  .list-view .card-thumbnail {
+    width: 52px;
+    height: 52px;
+  }
+}
+
+@media print {
+  .card-ghost { display: none !important; }
+}

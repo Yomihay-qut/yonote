@@ -5,8 +5,12 @@ import App from './App'
 import './styles/tokens.css'
 import './styles/base.css'
 import './styles/workspace.css'
+import './styles/cards.css'
 import './styles/editor.css'
+import './styles/note-content.css'
 import './styles/overlays.css'
+import './styles/settings.css'
+import './styles/history.css'
 import { Capacitor } from '@capacitor/core'
 
 // Synchronously apply persisted theme/accent/motion before first React paint to prevent startup flash.

@@ -69,3 +69,16 @@ flowchart LR
 | `server/history.go`、`cleanup.go` | 历史快照与搜索、彻底删除与定期清理 |
 | `server/files.go` | 附件秒传/上传/下载、公开分享、设备与用户管理 |
 | `server/agent.go` / `mcp.go` | Scoped AI API 与 Streamable HTTP MCP 服务 |
+
+## 样式维护
+
+`web/src/main.tsx` 按下表从上到下加载 `web/src/styles/` 中的样式。修改已有组件时，先找到它所属的文件和断点，在原规则内调整。
+
+| 文件 | 负责范围 |
+| --- | --- |
+| `tokens.css`、`base.css` | 主题、导出配色、全局重置、通用控件 |
+| `workspace.css`、`cards.css` | 页面分栏、抽屉、移动端转场、笔记卡片和拖放 |
+| `editor.css`、`note-content.css` | 编辑器布局与工具栏、富文本、源码、表格和附件 |
+| `overlays.css`、`settings.css`、`history.css` | 弹窗与菜单、设置面板、历史对比 |
+
+各模块的响应式规则和打印规则集中在文件末尾。`npm test` 会检查同一媒体条件下重复的选择器组，并验证隐藏的编辑器和工具栏退出布局。调整断点时，在 700px 和 1150px 两侧检查布局，并复查打印预览。

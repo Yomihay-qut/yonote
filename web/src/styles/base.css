@@ -1,23 +1,15 @@
 * { box-sizing: border-box; }
-html {
+html,
+body,
+#root {
   margin: 0;
   width: 100%;
   height: 100%;
   overflow: hidden;
 }
 body {
-  margin: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
   background: var(--bg);
   color: var(--text);
-}
-#root {
-  margin: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
 }
 button {
   font: inherit;
@@ -32,6 +24,8 @@ input,
 textarea {
   font: inherit;
   color: inherit;
+  -webkit-tap-highlight-color: transparent;
+  min-width: 0;
 }
 select {
   font: inherit;
@@ -41,11 +35,6 @@ select {
 a {
   -webkit-tap-highlight-color: transparent;
   color: var(--accent-ink, var(--accent));
-}
-input,
-textarea {
-  -webkit-tap-highlight-color: transparent;
-  min-width: 0;
 }
 button:disabled {
   opacity: 0.3;
@@ -102,7 +91,16 @@ small,
     transform: rotate(360deg);
   }
 }
-.glass { position: relative; }
+.glass {
+  position: relative;
+  isolation: isolate;
+  border: 1px solid rgba(var(--rim), 0.19);
+  background: linear-gradient(145deg, #ffffff0d, #ffffff02 38%, #ffffff06 84%),
+    rgba(var(--glass-rgb), 0.56);
+  backdrop-filter: blur(16px) saturate(1.45);
+  -webkit-backdrop-filter: blur(16px) saturate(1.45);
+  box-shadow: inset 0 1px 1px #ffffff16, inset 0 -1px 1px #0003, 0 12px 32px #0003;
+}
 .icon-button {
   display: inline-flex;
   align-items: center;
@@ -174,13 +172,23 @@ small,
   align-items: center;
   border: 1px solid var(--line);
   border-radius: 13px;
-  margin-bottom: 23px;
   color: var(--muted);
   flex-shrink: 0;
+  height: 44px;
+  padding: 0 9px 0 12px;
+  gap: 8px;
+  margin: 0;
+  background: color-mix(in srgb, var(--card) 50%, var(--bg));
+  transition: border-color 130ms ease, box-shadow 130ms ease;
 }
 .search-field input {
   background: none;
   border: 0;
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  color: var(--text);
+  font-size: 0.875rem;
 }
 .search-field input:focus-visible { outline: none; }
 .search-field kbd {
@@ -240,6 +248,10 @@ small,
 .checkbox-label {
   display: flex;
   align-items: center;
+  font-size: 12px;
+  color: var(--text);
+  gap: 12px;
+  margin: 20px 0 0;
 }
 .menu-anchor { position: relative; }
 .color-options {
@@ -295,45 +307,12 @@ small,
   background: var(--line);
   border-radius: 10px;
 }
-
-@media (max-width: 700px) {
-  .search-field { border-radius: 24px; }
-  .search-field kbd { display: none; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation: none !important;
-    transition: none !important;
-    scroll-behavior: auto !important;
-  }
-  .glass::before { display: none; }
-}
-
 :root[data-motion='false'] *,
 :root[data-motion='false'] *::before {
   animation: none !important;
   transition: none !important;
 }
 :root[data-motion='false'] .glass::before { display: none; }
-
-@media print {
-  @page {
-      size: A4;
-      margin: 16mm 14mm;
-    }
-  html,
-  body,
-  #root {
-    height: auto;
-    overflow: visible;
-    background: #fff;
-    color: #111;
-  }
-}
-
 button,
 select {
   transition: transform 160ms var(--ease-out),
@@ -341,10 +320,6 @@ select {
     background-color 120ms ease;
 }
 button:active { transform: scale(0.96); }
-.glass {
-  isolation: isolate;
-  border: 1px solid rgba(var(--rim), 0.13);
-}
 .glass::before {
   content: '';
   position: absolute;
@@ -357,20 +332,7 @@ button:active { transform: scale(0.96); }
   mask-composite: exclude;
   -webkit-mask-composite: xor;
   opacity: 0.75;
-}
-@keyframes shade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-.checkbox-label {
-  font-size: 12px;
-  color: var(--text);
-  gap: 12px;
-  margin: 20px 0 0;
+  background: linear-gradient(135deg, #ffffff66, #ffffff0c 24%, #ffffff00 52%, #ffffff36);
 }
 .checkbox-label input {
   accent-color: var(--accent);
@@ -416,23 +378,6 @@ button:active { transform: scale(0.96); }
     0 9px 25px #19191912;
   background: linear-gradient(140deg, #ffffff7a, #ffffff17 40%, #fff3), rgba(249, 249, 246, 0.66);
 }
-
-@media (max-width: 700px) {
-  .search-field {
-    margin-bottom: 18px;
-    border-color: color-mix(in srgb, var(--text) 13%, transparent);
-  }
-}
-
-.glass {
-  background: linear-gradient(145deg, #ffffff0d, #ffffff02 38%, #ffffff06 84%),
-    rgba(var(--glass-rgb), 0.56);
-  border-color: rgba(var(--rim), 0.19);
-  backdrop-filter: blur(16px) saturate(1.45);
-  -webkit-backdrop-filter: blur(16px) saturate(1.45);
-  box-shadow: inset 0 1px 1px #ffffff16, inset 0 -1px 1px #0003, 0 12px 32px #0003;
-}
-.glass::before { background: linear-gradient(135deg, #ffffff66, #ffffff0c 24%, #ffffff00 52%, #ffffff36); }
 .icon-button,
 .segment,
 .choice-trigger {
@@ -539,24 +484,9 @@ button:active { transform: scale(0.96); }
     transform: translate3d(-50%, 0, 0) scale(1);
   }
 }
-.search-field {
-  height: 44px;
-  padding: 0 9px 0 12px;
-  gap: 8px;
-  margin: 0;
-  background: color-mix(in srgb, var(--card) 50%, var(--bg));
-  transition: border-color 130ms ease, box-shadow 130ms ease;
-}
 .search-field:focus-within {
   border-color: color-mix(in srgb, var(--accent) 57%, var(--line));
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
-}
-.search-field input {
-  flex: 1;
-  width: 0;
-  min-width: 0;
-  color: var(--text);
-  font-size: 0.875rem;
 }
 .outgoing-content {
   position: absolute !important;
@@ -620,10 +550,38 @@ button:active { transform: scale(0.96); }
   }
 }
 
+@media (max-width: 700px) {
+  .search-field {
+    border-radius: 24px;
+    border-color: color-mix(in srgb, var(--text) 13%, transparent);
+  }
+  .search-field kbd { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .glass::before { display: none; }
   .icon-button::before { display: none; }
 }
 
 @media print {
+  @page {
+    size: A4;
+    margin: 16mm 14mm;
+  }
+  html,
+  body,
+  #root {
+    height: auto;
+    overflow: visible;
+    background: #fff;
+    color: #111;
+  }
   .outgoing-content { display: none !important; }
 }
