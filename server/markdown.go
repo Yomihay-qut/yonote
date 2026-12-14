@@ -18,7 +18,14 @@ var (
 func markdownToDoc(md string) map[string]any {
 	md = strings.ReplaceAll(md, "\r\n", "\n")
 	md = strings.ReplaceAll(md, "\r", "\n")
-	lines := strings.Split(md, "\n")
+	return parseMarkdownLines(strings.Split(md, "\n"), 0)
+}
+
+// Preserve excess quote markers as text instead of building a document too
+// deep for the JSON encoders used by the server and clients.
+const maxQuoteDepth = 64
+
+func parseMarkdownLines(lines []string, depth int) map[string]any {
 	nodes := []any{}
 	i := 0
 	for i < len(lines) {
@@ -69,7 +76,7 @@ func markdownToDoc(md string) map[string]any {
 			continue
 		}
 		// Blockquote
-		if strings.HasPrefix(trimmed, ">") {
+		if depth < maxQuoteDepth && strings.HasPrefix(trimmed, ">") {
 			var quoteLines []string
 			for i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), ">") {
 				q := strings.TrimSpace(lines[i])
@@ -78,7 +85,7 @@ func markdownToDoc(md string) map[string]any {
 				quoteLines = append(quoteLines, q)
 				i++
 			}
-			inner := markdownToDoc(strings.Join(quoteLines, "\n"))
+			inner := parseMarkdownLines(quoteLines, depth+1)
 			nodes = append(nodes, map[string]any{
 				"type":    "blockquote",
 				"content": inner["content"],

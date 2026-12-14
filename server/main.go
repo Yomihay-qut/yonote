@@ -27,6 +27,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 	_ "modernc.org/sqlite"
@@ -1275,6 +1276,9 @@ func (a *app) history(w http.ResponseWriter, r *http.Request, u user) error {
 }
 func (a *app) search(w http.ResponseWriter, r *http.Request, u user) error {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if !utf8.ValidString(q) || strings.ContainsRune(q, 0) {
+		return bad("搜索关键词包含无效字符")
+	}
 	if q == "" {
 		output(w, 200, []record{})
 		return nil
