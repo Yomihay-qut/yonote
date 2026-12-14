@@ -15,7 +15,9 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path"
@@ -35,9 +37,11 @@ var appVersion = "1.2.4"
 type app struct {
 	db               *sql.DB
 	dir, web, origin string
+	trustedProxies   []netip.Prefix
 	mu               sync.Mutex
 	loginMu          sync.Mutex
 	attempts         map[string]attempt
+	loginSem         chan struct{}
 	agentMu          sync.Mutex
 	agentHits        map[string]attempt
 }
@@ -62,15 +66,17 @@ type record struct {
 	Value     map[string]any `json:"value"`
 }
 type mutation struct {
-	OpID   string `json:"opId"`
-	Base   int64  `json:"base"`
-	Record record `json:"record"`
+	OpID      string   `json:"opId"`
+	Base      int64    `json:"base"`
+	PrevOpIDs []string `json:"prevOpIds,omitempty"`
+	Record    record   `json:"record"`
 }
 type receipt struct {
-	OpID      string  `json:"opId"`
-	Record    record  `json:"record"`
-	Conflict  *record `json:"conflict,omitempty"`
-	Unchanged bool    `json:"unchanged,omitempty"`
+	OpID         string  `json:"opId"`
+	Record       record  `json:"record"`
+	Conflict     *record `json:"conflict,omitempty"`
+	Unchanged    bool    `json:"unchanged,omitempty"`
+	ServerMerged bool    `json:"serverMerged,omitempty"`
 }
 type compactReceipt struct {
 	OpID      string  `json:"opId"`
@@ -140,7 +146,15 @@ func openApp(dir, web, origin string) (*app, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	a := &app{db: db, dir: dir, web: web, origin: origin, attempts: map[string]attempt{}, agentHits: map[string]attempt{}}
+	a := &app{
+		db:        db,
+		dir:       dir,
+		web:       web,
+		origin:    origin,
+		attempts:  map[string]attempt{},
+		loginSem:  make(chan struct{}, 4),
+		agentHits: map[string]attempt{},
+	}
 	_, e = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,username TEXT UNIQUE NOT NULL,pass TEXT NOT NULL,admin INTEGER NOT NULL DEFAULT 0,quota INTEGER NOT NULL DEFAULT 2147483648,disabled INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL,token TEXT UNIQUE NOT NULL,last_seen TEXT NOT NULL);
@@ -151,7 +165,7 @@ func openApp(dir, web, origin string) (*app, error) {
  CREATE TABLE IF NOT EXISTS sync_seq(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,user_id TEXT NOT NULL,record TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS changes_user_seq ON changes(user_id,seq);
- CREATE TABLE IF NOT EXISTS receipts(user_id TEXT NOT NULL,op_id TEXT NOT NULL,response TEXT NOT NULL,created TEXT NOT NULL DEFAULT '',PRIMARY KEY(user_id,op_id));
+ CREATE TABLE IF NOT EXISTS receipts(user_id TEXT NOT NULL,op_id TEXT NOT NULL,response TEXT NOT NULL,created TEXT NOT NULL DEFAULT '',record_id TEXT NOT NULL DEFAULT '',version INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(user_id,op_id));
  CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,note_id TEXT NOT NULL,created TEXT NOT NULL,record TEXT NOT NULL,source TEXT NOT NULL DEFAULT 'user',version INTEGER NOT NULL DEFAULT 0);
  CREATE INDEX IF NOT EXISTS history_note ON history(user_id,note_id,created);
  CREATE TABLE IF NOT EXISTS blobs(user_id TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,mime TEXT NOT NULL,PRIMARY KEY(user_id,hash));
@@ -198,6 +212,21 @@ func migrateSyncSchema(db *sql.DB) error {
 		return e
 	}
 	if e := ensureColumn(db, "receipts", "created", "TEXT NOT NULL DEFAULT ''"); e != nil {
+		return e
+	}
+	if e := ensureColumn(db, "receipts", "record_id", "TEXT NOT NULL DEFAULT ''"); e != nil {
+		return e
+	}
+	if e := ensureColumn(db, "receipts", "version", "INTEGER NOT NULL DEFAULT 0"); e != nil {
+		return e
+	}
+	if _, e := db.Exec("CREATE INDEX IF NOT EXISTS receipts_record_version ON receipts(user_id,record_id,version)"); e != nil {
+		return e
+	}
+	if _, e := db.Exec(`UPDATE receipts
+		SET record_id = COALESCE(json_extract(response,'$.record.id'),''),
+		    version = COALESCE(json_extract(response,'$.record.version'),0)
+		WHERE record_id = '' AND response != ''`); e != nil {
 		return e
 	}
 	if e := ensureColumn(db, "history", "source", "TEXT NOT NULL DEFAULT 'user'"); e != nil {
@@ -504,6 +533,99 @@ func (a *app) setup(w http.ResponseWriter, r *http.Request) {
 	u := user{ID: uid, Username: username, Admin: true, Quota: 2147483648, Used: 0}
 	output(w, 200, map[string]any{"token": token, "user": u})
 }
+func (a *app) setTrustedProxies(spec string) error {
+	var list []netip.Prefix
+	for _, part := range strings.Split(spec, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "/") {
+			p, err := netip.ParsePrefix(item)
+			if err != nil {
+				return errors.New("invalid YONOTE_TRUSTED_PROXIES entry: " + item)
+			}
+			if p.Addr().Is4In6() {
+				bits := p.Bits() - 96
+				if bits < 0 {
+					bits = 0
+				}
+				p = netip.PrefixFrom(p.Addr().Unmap(), bits)
+			}
+			list = append(list, p.Masked())
+		} else {
+			addr, err := netip.ParseAddr(item)
+			if err != nil {
+				return errors.New("invalid YONOTE_TRUSTED_PROXIES entry: " + item)
+			}
+			addr = addr.Unmap()
+			list = append(list, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	a.trustedProxies = list
+	return nil
+}
+
+func (a *app) isTrustedProxy(addr netip.Addr) bool {
+	if !addr.IsValid() || len(a.trustedProxies) == 0 {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range a.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRemoteIP(remoteAddr string) (netip.Addr, string) {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(host, "[")
+		host = strings.TrimSuffix(host, "]")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr, addr.String()
+	}
+	return netip.Addr{}, host
+}
+
+// clientIP returns the direct peer IP unless the immediate peer is in trustedProxies,
+// in which case proxy-supplied headers (X-Real-IP, then right-to-left X-Forwarded-For) are honored.
+func (a *app) clientIP(r *http.Request) string {
+	peerAddr, peerStr := parseRemoteIP(r.RemoteAddr)
+	if !peerAddr.IsValid() || !a.isTrustedProxy(peerAddr) {
+		return peerStr
+	}
+	if raw := strings.TrimSpace(r.Header.Get("X-Real-IP")); raw != "" {
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var chain []netip.Addr
+		for _, part := range parts {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(part)); err == nil {
+				chain = append(chain, addr.Unmap())
+			}
+		}
+		if len(chain) > 0 {
+			for i := len(chain) - 1; i >= 0; i-- {
+				if !a.isTrustedProxy(chain[i]) {
+					return chain[i].String()
+				}
+			}
+			return chain[0].String()
+		}
+	}
+	return peerStr
+}
+
 func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Username, Password, Device string }
 	if e := decodeLimit(w, r, &in, 4<<10); e != nil {
@@ -514,11 +636,7 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, apiError{401, "账号或密码错误"})
 		return
 	}
-	// Rate limit by direct peer address; reverse proxy is trusted only when explicitly configured outside the app.
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i >= 0 {
-		host = host[:i]
-	}
+	host := a.clientIP(r)
 	a.loginMu.Lock()
 	at := a.attempts[host]
 	if time.Since(at.start) > time.Minute {
@@ -542,7 +660,21 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	var u user
 	var pass string
 	e := a.db.QueryRow("SELECT id,username,pass,admin,quota,disabled FROM users WHERE username=?", strings.TrimSpace(in.Username)).Scan(&u.ID, &u.Username, &pass, &u.Admin, &u.Quota, &u.Disabled)
-	if e != nil || !passwordOK(in.Password, pass) || u.Disabled {
+	if e != nil || u.Disabled {
+		fail(w, apiError{401, "账号或密码错误"})
+		return
+	}
+	if a.loginSem != nil {
+		select {
+		case a.loginSem <- struct{}{}:
+			defer func() { <-a.loginSem }()
+		default:
+			w.Header().Set("Retry-After", "5")
+			fail(w, apiError{503, "登录校验繁忙，请稍后重试"})
+			return
+		}
+	}
+	if !passwordOK(in.Password, pass) {
 		fail(w, apiError{401, "账号或密码错误"})
 		return
 	}
@@ -576,6 +708,9 @@ func main() {
 		log.Fatal(e)
 	}
 	defer a.db.Close()
+	if e = a.setTrustedProxies(os.Getenv("YONOTE_TRUSTED_PROXIES")); e != nil {
+		log.Fatal(e)
+	}
 	if *backup != "" {
 		target, e := filepath.Abs(*backup)
 		if e != nil {
@@ -741,6 +876,37 @@ func validRecord(tx *sql.Tx, uid string, v record) error {
 	return nil
 }
 
+// resolveCausalBase advances the client's stale base across its own prior operations
+// whose receipts were lost in transit, stopping if any prior operation was server-merged
+// so another device's interleaved edits are never silently overwritten.
+func resolveCausalBase(tx *sql.Tx, uid, recordID string, base int64, prevOpIDs []string) (int64, *record) {
+	if len(prevOpIDs) > 16 {
+		prevOpIDs = prevOpIDs[len(prevOpIDs)-16:]
+	}
+	effectiveBase := base
+	var ancestor *record
+	for _, opID := range prevOpIDs {
+		if len(opID) < 8 || len(opID) > 100 {
+			continue
+		}
+		var raw string
+		if tx.QueryRow("SELECT response FROM receipts WHERE user_id=? AND op_id=?", uid, opID).Scan(&raw) != nil {
+			continue
+		}
+		var prev receipt
+		if json.Unmarshal([]byte(raw), &prev) != nil {
+			continue
+		}
+		if prev.Record.ID != recordID || prev.Record.Version <= effectiveBase || boolValue(prev.Record.Value, "purged") || prev.ServerMerged {
+			continue
+		}
+		effectiveBase = prev.Record.Version
+		rec := prev.Record
+		ancestor = &rec
+	}
+	return effectiveBase, ancestor
+}
+
 // Mutations, receipts, conflict copies, history, search index and change cursors commit atomically.
 func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 	var in struct {
@@ -824,6 +990,7 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 		}
 		var conflict *record
 		unchanged := false
+		mergedOK := false
 		if oe == nil && boolValue(old.Value, "purged") {
 			// Permanent deletion is final for the old ID. A genuinely new offline
 			// edit is recoverable under a fresh ID; replaying the old deletion is a no-op.
@@ -846,10 +1013,22 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 			v = old
 			unchanged = true
 		} else {
-			if oe == nil && old.Version != m.Base && v.Kind != "folder" {
-				mergedOK := false
+			effectiveBase := m.Base
+			var causalAncestor *record
+			if oe == nil && old.Version != effectiveBase && len(m.PrevOpIDs) > 0 {
+				effectiveBase, causalAncestor = resolveCausalBase(tx, u.ID, v.ID, effectiveBase, m.PrevOpIDs)
+			}
+			if oe == nil && old.Version != effectiveBase && v.Kind != "folder" {
 				if v.Kind == "note" && old.DeletedAt == nil && v.DeletedAt == nil {
-					if ancestor, found := findNoteHistorySnapshot(tx, u.ID, v.ID, m.Base); found {
+					var ancestor record
+					var found bool
+					if causalAncestor != nil && causalAncestor.Version == effectiveBase && causalAncestor.DeletedAt == nil {
+						ancestor = *causalAncestor
+						found = true
+					} else {
+						ancestor, found = findNoteHistorySnapshot(tx, u.ID, v.ID, effectiveBase)
+					}
+					if found {
 						if merged, ok := tryThreeWayMergeNote(ancestor, old, v); ok {
 							v = merged
 							mergedOK = true
@@ -892,9 +1071,9 @@ func (a *app) push(w http.ResponseWriter, r *http.Request, u user) error {
 				}
 			}
 		}
-		rr := receipt{OpID: m.OpID, Record: v, Conflict: conflict, Unchanged: unchanged}
+		rr := receipt{OpID: m.OpID, Record: v, Conflict: conflict, Unchanged: unchanged, ServerMerged: mergedOK}
 		raw, _ := json.Marshal(rr)
-		if _, e = tx.Exec("INSERT INTO receipts(user_id,op_id,response,created) VALUES(?,?,?,?)", u.ID, m.OpID, string(raw), now()); e != nil {
+		if _, e = tx.Exec("INSERT INTO receipts(user_id,op_id,response,created,record_id,version) VALUES(?,?,?,?,?,?)", u.ID, m.OpID, string(raw), now(), v.ID, v.Version); e != nil {
 			return e
 		}
 		trackReceipt(rr, serverAltered)

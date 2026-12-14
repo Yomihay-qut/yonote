@@ -374,4 +374,109 @@ describe('late receipt safety across tabs', () => {
       Object.defineProperty(nav, 'locks', { configurable: true, value: prevLocks })
     }
   })
+
+  it('sends causal prevOpIds after a lost response followed by continued editing, then clears unackedOpIds on success', async () => {
+    const { db, engine } = setup()
+    await applyPull(db, [record('causal-note', 1, 'initial')], 1)
+    await save(db, 'causal-note', 'note', { title: 'first edit', plainText: 'first edit' })
+    const firstOpId = (await db.outbox.get('causal-note'))!.opId
+    const sentMutations: Array<{ opId: string; base: number; prevOpIds?: string[] }> = []
+    let attempt = 0
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).replace(session.base, '')
+        if (path === '/api/sync') {
+          const m = JSON.parse(String(init?.body)).mutations[0]
+          sentMutations.push({ opId: m.opId, base: m.base, prevOpIds: m.prevOpIds })
+          if (++attempt === 1) throw Error('network timeout')
+          return json({
+            receipts: [{ opId: m.opId, id: 'causal-note', version: 3, updatedAt: timestamp }],
+            nextCursor: 3,
+            hasOtherChanges: false,
+          })
+        }
+        return json({ records: [], cursor: 1, more: false })
+      }),
+    )
+
+    await engine.run()
+    expect((await db.records.get('causal-note'))?.unackedOpIds).toEqual([firstOpId])
+
+    // User keeps editing before the retry runs, overwriting the single outbox slot with a new opId.
+    await save(db, 'causal-note', 'note', { title: 'second edit', plainText: 'second edit' })
+    const secondOpId = (await db.outbox.get('causal-note'))!.opId
+    expect(secondOpId).not.toBe(firstOpId)
+
+    await engine.run()
+    expect(sentMutations).toEqual([
+      { opId: firstOpId, base: 1, prevOpIds: undefined },
+      { opId: secondOpId, base: 1, prevOpIds: [firstOpId] },
+    ])
+    expect(await db.outbox.count()).toBe(0)
+    expect((await db.records.get('causal-note'))?.unackedOpIds).toBeUndefined()
+    expect((await db.records.get('causal-note'))?.version).toBe(3)
+  })
+
+  it('does not re-push at 0ms during continuous typing and preserves the debounce schedule after run finishes', async () => {
+    const db = new NoteDB('sync-test-' + crypto.randomUUID())
+    opened.push(db)
+    const states: SyncState[] = []
+    const engine = new SyncEngine(db, session, (s) => states.push(s))
+    engines.push(engine)
+
+    await applyPull(db, [record('typing-note', 5, 'base')], 5)
+    await save(db, 'typing-note', 'note', { title: 'v1', plainText: 'v1' })
+    const firstOpId = (await db.outbox.get('typing-note'))!.opId
+
+    let syncCalls = 0
+    let releaseSync!: () => void
+    const syncInFlight = new Promise<void>((resolve) => {
+      releaseSync = resolve
+    })
+    let notifySyncStarted!: () => void
+    const syncStarted = new Promise<void>((resolve) => {
+      notifySyncStarted = resolve
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).replace(session.base, '')
+        if (path === '/api/sync') {
+          syncCalls++
+          const m = JSON.parse(String(init?.body)).mutations[0]
+          notifySyncStarted()
+          await syncInFlight
+          return json({
+            receipts: [{ opId: m.opId, id: 'typing-note', version: 6, updatedAt: timestamp }],
+            nextCursor: 6,
+            hasOtherChanges: false,
+          })
+        }
+        return json({ records: [], cursor: 6, more: false })
+      }),
+    )
+
+    const runPromise = engine.run()
+    await syncStarted
+
+    // While upload is in flight, user continues typing and schedules a 3000ms debounce.
+    await save(db, 'typing-note', 'note', { title: 'v2 typing', plainText: 'v2 typing' })
+    engine.schedule(3000)
+
+    const scheduleSpy = vi.spyOn(engine, 'schedule').mockImplementation(() => {})
+    releaseSync()
+    await runPromise
+
+    expect(syncCalls).toBe(1)
+    expect(firstOpId).toBeTruthy()
+    expect(await db.outbox.count()).toBe(1)
+    expect((await db.outbox.get('typing-note'))?.base).toBe(6)
+    expect(scheduleSpy).toHaveBeenCalledTimes(1)
+    const scheduledDelay = scheduleSpy.mock.calls[0][0]!
+    expect(scheduledDelay).toBeGreaterThanOrEqual(100)
+    expect(scheduledDelay).toBeLessThanOrEqual(3000)
+  })
 })

@@ -39,6 +39,7 @@ export type LocalRecord = RecordData & {
   rev: number
   syncedHash?: string
   ownAckedVersion?: number
+  unackedOpIds?: string[]
 }
 // List queries never read rich-text documents or full note bodies.
 export type RecordSummary = LocalRecord & { thumbnailId?: string; characterCount?: number }

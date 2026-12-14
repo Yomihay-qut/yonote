@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto'
 import Dexie from 'dexie'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { applyPull, applyReceipt, dbName, deleteFolder, initialize, NoteDB, purgeLocalRecord, save, searchRecordIds } from './store'
+import { applyPull, applyReceipt, dbName, deleteFolder, initialize, markChunkInFlight, NoteDB, purgeLocalRecord, save, searchRecordIds } from './store'
 import type { Doc, RecordData, Session } from './types'
 
 const opened: NoteDB[] = []
@@ -225,6 +225,67 @@ describe('content-hash deduplication and compact receipts', () => {
     // Even if a stale baseVersion (e.g. 5) is passed, persisted ownAckedVersion floor keeps base >= 20.
     await save(db, 'compact-note', 'note', { title: '继续编辑' }, undefined, 5)
     expect((await db.outbox.get('compact-note'))?.base).toBe(20)
+  })
+
+  it('prevents self-conflict when user backspaces back to syncedHash while an edit is in flight', async () => {
+    const db = database()
+    await applyPull(db, [record('note-backspace', 1332, '7.')], 1332)
+    await save(db, 'note-backspace', 'note', { title: '7.12.11', plainText: '7.12.11' })
+    const inFlight = (await db.outbox.get('note-backspace'))!
+    await markChunkInFlight(db, [inFlight])
+
+    // While v1333 is in flight, user backspaces back to '7.' (same hash as v1332).
+    // Because inFlight is unacked, save() must NOT clear outbox/dirty.
+    await save(db, 'note-backspace', 'note', { title: '7.', plainText: '7.' })
+    expect(await db.outbox.get('note-backspace')).toBeDefined()
+    expect((await db.records.get('note-backspace'))?.dirty).toBe(1)
+
+    // Server acks the earlier in-flight edit as v1333 (compact receipt).
+    await applyReceipt(db, inFlight, {
+      opId: inFlight.opId,
+      id: 'note-backspace',
+      version: 1333,
+      updatedAt: timestamp,
+    })
+    const afterAck = (await db.records.get('note-backspace'))!
+    const queued = (await db.outbox.get('note-backspace'))!
+    expect(afterAck.version).toBe(1333)
+    expect(afterAck.ownAckedVersion).toBe(1333)
+    expect(afterAck.dirty).toBe(1)
+    expect(queued.base).toBe(1333)
+
+    // Subsequent edit before the second sync flushes still carries base >= 1333.
+    await save(db, 'note-backspace', 'note', { title: '7.微调26.1', plainText: '7.微调26.1' }, undefined, 1332)
+    expect((await db.outbox.get('note-backspace'))?.base).toBe(1333)
+  })
+
+  it('advances version and re-queues dirty state when receipt arrives with empty outbox and diverging local content', async () => {
+    const db = database()
+    await applyPull(db, [record('note-orphan', 10, 'base')], 10)
+    await save(db, 'note-orphan', 'note', { title: 'in-flight edit', plainText: 'in-flight edit' })
+    const sent = (await db.outbox.get('note-orphan'))!
+    // Simulate outbox having been cleared prematurely while local state diverged.
+    await db.outbox.delete('note-orphan')
+    await db.records.update('note-orphan', {
+      dirty: 0,
+      value: { title: 'reverted local', plainText: 'reverted local', folderId: '' },
+    })
+
+    await applyReceipt(db, sent, {
+      opId: sent.opId,
+      id: 'note-orphan',
+      version: 11,
+      updatedAt: timestamp,
+    })
+
+    const local = (await db.records.get('note-orphan'))!
+    const requeued = (await db.outbox.get('note-orphan'))!
+    expect(local.version).toBe(11)
+    expect(local.ownAckedVersion).toBe(11)
+    expect(local.dirty).toBe(1)
+    expect(local.value.title).toBe('reverted local')
+    expect(requeued.base).toBe(11)
+    expect(requeued.record.value.title).toBe('reverted local')
   })
 })
 

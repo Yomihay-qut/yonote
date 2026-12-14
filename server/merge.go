@@ -22,6 +22,22 @@ func findNoteHistorySnapshot(tx *sql.Tx, uid, noteID string, version int64) (rec
 		uid, noteID, version, version,
 	).Scan(&raw)
 	if err != nil {
+		err = tx.QueryRow(
+			`SELECT COALESCE(json_extract(response, '$.record'), '') FROM receipts
+			 WHERE user_id=? AND record_id=? AND version=?
+			 ORDER BY created DESC, rowid DESC LIMIT 1`,
+			uid, noteID, version,
+		).Scan(&raw)
+		if err != nil || raw == "" {
+			return record{}, false
+		}
+		var rec record
+		if json.Unmarshal([]byte(raw), &rec) != nil || rec.ID != noteID || rec.Value == nil || boolValue(rec.Value, "purged") {
+			return record{}, false
+		}
+		return rec, true
+	}
+	if err != nil {
 		return record{}, false
 	}
 	var rec record

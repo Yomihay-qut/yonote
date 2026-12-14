@@ -198,8 +198,24 @@ export function recordContentHash(
 }
 
 export function plainRecord(r: LocalRecord): RecordData {
-  const { dirty, rev, syncedHash, ownAckedVersion, ...out } = r
+  const { dirty, rev, syncedHash, ownAckedVersion, unackedOpIds, ...out } = r
   return out
+}
+
+export async function markChunkInFlight(db: NoteDB, chunk: Outbox[]): Promise<Map<string, string[]>> {
+  const prevByOp = new Map<string, string[]>()
+  await db.transaction('rw', db.records, async () => {
+    for (const sent of chunk) {
+      const rec = await db.records.get(sent.id)
+      const prev = (rec?.unackedOpIds || []).filter((op) => op !== sent.opId)
+      if (prev.length) prevByOp.set(sent.opId, prev)
+      if (rec) {
+        const nextUnacked = [...prev, sent.opId].slice(-8)
+        await db.records.update(sent.id, { unackedOpIds: nextUnacked })
+      }
+    }
+  })
+  return prevByOp
 }
 async function putRecord(db: NoteDB, record: LocalRecord) {
   await db.records.put(record)
@@ -259,9 +275,9 @@ export async function save(
     const nextDeletedAt = deletedAt === undefined ? old?.deletedAt || null : deletedAt
     const nextValue: Value = { ...(old?.value || { createdAt: new Date().toISOString() }), ...patch }
 
-    // Content-hash short-circuit: if local state matches the last acknowledged server state,
-    // skip creating/keeping any outbox mutation (zero wasted upload bandwidth).
-    if (old && old.syncedHash) {
+    // Content-hash short-circuit: if local state matches the last acknowledged server state
+    // and there are no unacknowledged in-flight operations, skip creating/keeping any outbox mutation.
+    if (old && old.syncedHash && !old.unackedOpIds?.length) {
       const nextHash = recordContentHash(kind, nextDeletedAt, nextValue)
       if (nextHash === old.syncedHash) {
         if (!old.dirty && !pending) return
@@ -290,6 +306,7 @@ export async function save(
       rev: (old?.rev || 0) + 1,
       syncedHash: old?.syncedHash,
       ownAckedVersion: old?.ownAckedVersion,
+      unackedOpIds: old?.unackedOpIds,
     }
     const minAck = old?.ownAckedVersion || 0
     const base = pending
@@ -347,6 +364,7 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
         rev: current?.rev || 0,
         syncedHash: ackedHash,
         ownAckedVersion: nextOwnAck,
+        unackedOpIds: undefined,
       })
       await db.outbox.delete(sent.id)
     } else if (current && pending && ackedVersion > current.version) {
@@ -359,14 +377,17 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
           dirty: 0,
           syncedHash: ackedHash,
           ownAckedVersion: nextOwnAck,
+          unackedOpIds: undefined,
         })
         await db.outbox.delete(sent.id)
       } else {
+        const keepUnacked = current.unackedOpIds?.includes(pending.opId) ? [pending.opId] : undefined
         const r: LocalRecord = {
           ...current,
           version: ackedVersion,
           syncedHash: ackedHash,
           ownAckedVersion: nextOwnAck,
+          unackedOpIds: keepUnacked,
         }
         await putRecord(db, r)
         await db.outbox.put({
@@ -376,6 +397,39 @@ export async function applyReceipt(db: NoteDB, sent: Outbox, result: Receipt) {
           record: plainRecord(r),
         })
       }
+    } else if (current && !pending && ackedVersion > current.version) {
+      const localHash = recordContentHash(current.kind, current.deletedAt, current.value)
+      if (localHash === ackedHash) {
+        await putRecord(db, {
+          ...current,
+          version: ackedVersion,
+          updatedAt: ackedUpdatedAt,
+          dirty: 0,
+          syncedHash: ackedHash,
+          ownAckedVersion: nextOwnAck,
+          unackedOpIds: undefined,
+        })
+      } else {
+        const r: LocalRecord = {
+          ...current,
+          version: ackedVersion,
+          dirty: 1,
+          syncedHash: ackedHash,
+          ownAckedVersion: nextOwnAck,
+          unackedOpIds: undefined,
+        }
+        await putRecord(db, r)
+        await db.outbox.put({
+          id: current.id,
+          opId: uuid(),
+          base: ackedVersion,
+          rev: current.rev,
+          record: plainRecord(r),
+        })
+      }
+    } else if (current && current.unackedOpIds?.includes(sent.opId)) {
+      const next = current.unackedOpIds.filter((op) => op !== sent.opId)
+      await db.records.update(current.id, { unackedOpIds: next.length ? next : undefined })
     }
     if (result.conflict) {
       const existing = await db.records.get(result.conflict.id)
@@ -404,6 +458,7 @@ export async function applyPull(db: NoteDB, records: RecordData[], cursor: numbe
           rev: (old?.rev || 0) + 1,
           syncedHash: recordContentHash(r.kind, r.deletedAt, r.value),
           ownAckedVersion: old?.ownAckedVersion,
+          unackedOpIds: undefined,
         })
     }
     const prev = Number((await db.meta.get('cursor'))?.value || 0)

@@ -776,3 +776,234 @@ func TestThreeWayMergeNonOverlappingAndConflictDedup(t *testing.T) {
 		t.Fatalf("expected record count to stay %d after dedup, got %d", countAfterFirstConflict, len(c.records()))
 	}
 }
+
+func TestLoginTrustedProxyRateLimitAndArgon2Cap(t *testing.T) {
+	c := newTestClient(t)
+
+	loginReq := func(remoteAddr, realIP, xff, username, password string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(map[string]string{
+			"username": username,
+			"password": password,
+			"device":   "proxy-test",
+		})
+		r := httptest.NewRequest("POST", "/api/login", bytes.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = remoteAddr
+		if realIP != "" {
+			r.Header.Set("X-Real-IP", realIP)
+		}
+		if xff != "" {
+			r.Header.Set("X-Forwarded-For", xff)
+		}
+		w := httptest.NewRecorder()
+		c.h.ServeHTTP(w, r)
+		return w
+	}
+
+	// 1. Default (no trusted proxies configured): spoofed X-Real-IP / X-Forwarded-For must NOT bypass RemoteAddr rate limit.
+	for i := 0; i < 12; i++ {
+		w := loginReq("127.0.0.1:10001", fmt.Sprintf("203.0.113.%d", i+1), fmt.Sprintf("198.51.100.%d", i+1), "nobody", "wrong")
+		if w.Code != 401 {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, w.Code)
+		}
+	}
+	if w := loginReq("127.0.0.1:10002", "203.0.113.99", "", "admin", "correct-horse-battery"); w.Code != 429 {
+		t.Fatalf("without trusted proxies, expected shared 127.0.0.1 bucket 429, got %d", w.Code)
+	}
+
+	// 2. Reject invalid trusted proxy specs.
+	if err := c.a.setTrustedProxies("127.0.0.1,bad-ip"); err == nil {
+		t.Fatal("expected error for invalid trusted proxy specification")
+	}
+
+	// 3. Configure trusted proxies and clear previous attempt state.
+	if err := c.a.setTrustedProxies("127.0.0.1, ::1, 10.0.0.0/8"); err != nil {
+		t.Fatalf("setTrustedProxies failed: %v", err)
+	}
+	c.a.loginMu.Lock()
+	c.a.attempts = map[string]attempt{}
+	c.a.loginMu.Unlock()
+
+	// Attacker 1.2.3.4 via local Nginx exhausts its own bucket.
+	for i := 0; i < 12; i++ {
+		if w := loginReq("127.0.0.1:20001", "1.2.3.4", "", "nobody", "wrong"); w.Code != 401 {
+			t.Fatalf("attacker attempt %d expected 401, got %d", i+1, w.Code)
+		}
+	}
+	if w := loginReq("127.0.0.1:20001", "1.2.3.4", "", "nobody", "wrong"); w.Code != 429 {
+		t.Fatalf("attacker 1.2.3.4 expected 429, got %d", w.Code)
+	}
+
+	// Legitimate user 5.6.7.8 via IPv4 and IPv6 trusted proxies is NOT locked out.
+	if w := loginReq("127.0.0.1:20002", "5.6.7.8", "", "admin", "correct-horse-battery"); w.Code != 200 {
+		t.Fatalf("legitimate user via IPv4 proxy expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if w := loginReq("[::1]:20003", "5.6.7.8", "", "admin", "correct-horse-battery"); w.Code != 200 {
+		t.Fatalf("legitimate user via IPv6 proxy expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Right-to-left X-Forwarded-For parsing skips trusted proxy 10.0.0.5 and attributes to locked 1.2.3.4 (ignoring spoofed leftmost 9.9.9.9).
+	if w := loginReq("127.0.0.1:20004", "", "9.9.9.9, 1.2.3.4, 10.0.0.5", "admin", "correct-horse-battery"); w.Code != 429 {
+		t.Fatalf("XFF right-to-left expected 429 for 1.2.3.4, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Untrusted direct peer 8.8.8.8 spoofing X-Real-IP: 1.2.3.4 uses its own bucket (8.8.8.8) and succeeds.
+	if w := loginReq("8.8.8.8:30001", "1.2.3.4", "", "admin", "correct-horse-battery"); w.Code != 200 {
+		t.Fatalf("untrusted direct peer should ignore X-Real-IP and use own bucket, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 4. Argon2id semaphore cap returns 503 + Retry-After when saturated, and recovers once released.
+	for i := 0; i < cap(c.a.loginSem); i++ {
+		c.a.loginSem <- struct{}{}
+	}
+	w503 := loginReq("127.0.0.1:20005", "9.8.7.6", "", "admin", "correct-horse-battery")
+	if w503.Code != 503 || w503.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 503 with Retry-After when Argon2 semaphore saturated, got %d header=%q", w503.Code, w503.Header().Get("Retry-After"))
+	}
+	for i := 0; i < cap(c.a.loginSem); i++ {
+		<-c.a.loginSem
+	}
+	if w200 := loginReq("127.0.0.1:20005", "9.8.7.6", "", "admin", "correct-horse-battery"); w200.Code != 200 {
+		t.Fatalf("expected 200 after semaphore released, got %d: %s", w200.Code, w200.Body.String())
+	}
+}
+
+func TestCausalPrevOpIDsPreventLostResponseSelfConflict(t *testing.T) {
+	c := newTestClient(t)
+	base := c.push(richNote("causal-self-1", "标题", []any{
+		paraBlock("第一段初始"),
+		paraBlock("第二段初始"),
+	}), 0)
+
+	// 1. Client sends op2 based on v1, server commits v2, but response is lost in transit.
+	edit2 := richNote("causal-self-1", "标题", []any{
+		paraBlock("第一段第一次修改"),
+		paraBlock("第二段初始"),
+	})
+	op2 := "op-causal-lost-2"
+	res2 := c.mutate(edit2, base.Record.Version, op2)
+
+	// 2. Client continues editing the SAME paragraph while still holding stale base=v1,
+	// carrying prevOpIds=[op2]. Server should advance base to v2 and avoid a conflict copy.
+	edit3 := richNote("causal-self-1", "标题", []any{
+		paraBlock("第一段最终修改"),
+		paraBlock("第二段初始"),
+	})
+	var syncResp struct {
+		Receipts []receipt `json:"receipts"`
+	}
+	mustJSON(t, c.request("POST", "/api/sync", map[string]any{
+		"mutations": []mutation{{
+			OpID:      "op-causal-follow-3",
+			Base:      base.Record.Version,
+			PrevOpIDs: []string{op2},
+			Record:    edit3,
+		}},
+	}), 200, &syncResp)
+	r3 := syncResp.Receipts[0]
+	if r3.Conflict != nil {
+		t.Fatalf("expected causal prevOpIds to suppress self-conflict, got %#v", r3.Conflict)
+	}
+	if r3.Record.Version <= res2.Record.Version {
+		t.Fatalf("expected version > %d, got %d", res2.Record.Version, r3.Record.Version)
+	}
+
+	// 3. Safety check: if a prior unacked op triggered a cross-device server auto-merge (ServerMerged=true),
+	// causal advancement MUST NOT skip conflict/merge protection so the other device's edit is never lost.
+	otherDev := richNote("causal-self-1", "标题", []any{
+		paraBlock("第一段最终修改"),
+		paraBlock("第二段另一设备新增内容"),
+	})
+	afterOther := c.push(otherDev, r3.Record.Version)
+
+	edit4 := richNote("causal-self-1", "标题", []any{
+		paraBlock("第一段客户端第四次修改"),
+		paraBlock("第二段初始"),
+	})
+	op4 := "op-causal-merged-4"
+	var resp4 struct {
+		Receipts []receipt `json:"receipts"`
+	}
+	mustJSON(t, c.request("POST", "/api/sync", map[string]any{
+		"mutations": []mutation{{
+			OpID:   op4,
+			Base:   r3.Record.Version,
+			Record: edit4,
+		}},
+	}), 200, &resp4)
+	r4 := resp4.Receipts[0]
+	if !r4.ServerMerged || r4.Conflict != nil {
+		t.Fatalf("expected op4 to auto-merge with ServerMerged=true, got %#v", r4)
+	}
+
+	// Client never received r4 (lost response), keeps editing paragraph 2 on stale base=r3 with prevOpIds=[op4].
+	edit5 := richNote("causal-self-1", "标题", []any{
+		paraBlock("第一段客户端第四次修改"),
+		paraBlock("第二段客户端冲突修改"),
+	})
+	var resp5 struct {
+		Receipts []receipt `json:"receipts"`
+	}
+	mustJSON(t, c.request("POST", "/api/sync", map[string]any{
+		"mutations": []mutation{{
+			OpID:      "op-causal-after-merge-5",
+			Base:      r3.Record.Version,
+			PrevOpIDs: []string{op4},
+			Record:    edit5,
+		}},
+	}), 200, &resp5)
+	r5 := resp5.Receipts[0]
+	if r5.Conflict == nil {
+		t.Fatalf("expected conflict copy instead of overwriting other device edit when prevOp was ServerMerged, got %#v (afterOther=%d)", r5, afterOther.Record.Version)
+	}
+	if !strings.Contains(stringValue(r5.Conflict.Value, "plainText"), "第二段另一设备新增内容") {
+		t.Fatalf("conflict copy lost other device edit: %s", stringValue(r5.Conflict.Value, "plainText"))
+	}
+}
+
+func TestThreeWayMergeFindsCoalescedHistoryAncestorViaReceipts(t *testing.T) {
+	c := newTestClient(t)
+	v1 := c.push(richNote("merge-coalesced-1", "病历", []any{
+		paraBlock("第一段基线"),
+		paraBlock("第二段不变"),
+		paraBlock("第三段基线"),
+	}), 0)
+
+	// Second user edit within 5 minutes (count=1 -> inserts 2nd history row for v2).
+	v2 := c.push(richNote("merge-coalesced-1", "病历", []any{
+		paraBlock("第一段版本2"),
+		paraBlock("第二段不变"),
+		paraBlock("第三段基线"),
+	}), v1.Record.Version)
+
+	// Third user edit within 5 minutes (count=2 -> coalesces/overwrites the v2 row in history table with v3).
+	v3 := c.push(richNote("merge-coalesced-1", "病历", []any{
+		paraBlock("第一段版本3"),
+		paraBlock("第二段不变"),
+		paraBlock("第三段基线"),
+	}), v2.Record.Version)
+
+	// Verify v2 is no longer in history table so the receipts fallback is actually exercised.
+	var histCount int
+	if err := c.a.db.QueryRow("SELECT count(*) FROM history WHERE user_id=? AND note_id=? AND version=?", c.uid, "merge-coalesced-1", v2.Record.Version).Scan(&histCount); err != nil {
+		t.Fatal(err)
+	}
+	if histCount != 0 {
+		t.Fatalf("expected v2 (%d) to be coalesced out of history table, got count=%d", v2.Record.Version, histCount)
+	}
+
+	// Another device edits paragraph 3 based on v2 (which was coalesced from history).
+	devB := richNote("merge-coalesced-1", "病历", []any{
+		paraBlock("第一段版本2"),
+		paraBlock("第二段不变"),
+		paraBlock("第三段另一设备修改"),
+	})
+	res := c.mutate(devB, v2.Record.Version, "op-merge-via-receipts")
+	if res.Conflict != nil {
+		t.Fatalf("expected three-way merge using receipts fallback to avoid conflict copy, got %#v (v3=%d)", res.Conflict, v3.Record.Version)
+	}
+	pt := stringValue(res.Record.Value, "plainText")
+	if !strings.Contains(pt, "第一段版本3") || !strings.Contains(pt, "第三段另一设备修改") {
+		t.Fatalf("merged content missing expected edits: %s", pt)
+	}
+}

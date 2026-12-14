@@ -1,5 +1,5 @@
 import i18n, { translateServerError } from './i18n'
-import { advanceCursor, applyPull, applyReceipt, type NoteDB } from './store'
+import { advanceCursor, applyPull, applyReceipt, markChunkInFlight, type NoteDB } from './store'
 import type { Outbox, RecordData, Receipt, Session } from './types'
 
 type SyncPushResponse = {
@@ -94,6 +94,8 @@ export class SyncEngine {
   private stopped = false
   private retries = 0
   private lastSyncedAt = 0
+  private requestedDueAt = 0
+  private hasRemainingOutbox = false
   private channel: BroadcastChannel | null = null
   constructor(
     public db: NoteDB,
@@ -144,19 +146,28 @@ export class SyncEngine {
   }
   schedule(ms = 650) {
     if (this.stopped) return
+    if (this.running) {
+      this.requestedDueAt = Date.now() + ms
+      return
+    }
     clearTimeout(this.timer)
     this.timer = setTimeout(() => void this.run(), ms)
   }
   private async sendChunk(chunk: Outbox[]): Promise<SyncPushResponse> {
     const cursor = Number((await this.db.meta.get('cursor'))?.value || 0)
+    const prevByOp = await markChunkInFlight(this.db, chunk)
     const res = await api<SyncPushResponse>(this.session!, '/api/sync', {
       method: 'POST',
       body: JSON.stringify({
-        mutations: chunk.map((sent) => ({
-          opId: sent.opId,
-          base: sent.base,
-          record: sent.record,
-        })),
+        mutations: chunk.map((sent) => {
+          const prevOpIds = prevByOp.get(sent.opId)
+          return {
+            opId: sent.opId,
+            base: sent.base,
+            ...(prevOpIds?.length ? { prevOpIds } : {}),
+            record: sent.record,
+          }
+        }),
         cursor,
         compact: true,
       }),
@@ -185,6 +196,8 @@ export class SyncEngine {
       return
     }
     this.running = true
+    this.requestedDueAt = 0
+    this.hasRemainingOutbox = false
     let deferredByLock = false
     try {
       const outcome = await withCrossTabLock('yonote-sync:' + this.db.name, async () => {
@@ -208,7 +221,12 @@ export class SyncEngine {
           ? LOCK_RETRY_MS
           : this.retries
             ? Math.min(60000, 2000 * 2 ** this.retries)
-            : 60000
+            : this.requestedDueAt > 0
+              ? Math.max(100, this.requestedDueAt - Date.now())
+              : this.hasRemainingOutbox
+                ? 1000
+                : 60000
+        this.requestedDueAt = 0
         this.schedule(delay)
       }
     }
@@ -220,9 +238,9 @@ export class SyncEngine {
     let canSkipPull = false
     try {
       // Send active folders first, then other records in bounded batches so folders always exist before referencing notes.
-      for (let pass = 0; pass < 8; pass++) {
-        const batch = await this.db.outbox.toArray()
-        if (!batch.length) break
+      // Flush only a single snapshot per run so continuous typing during upload respects debounce instead of 0ms re-pushing.
+      const batch = await this.db.outbox.toArray()
+      if (batch.length) {
         const activeFolders = batch.filter((a) => a.record.kind === 'folder' && !a.record.deletedAt)
         const rest = batch.filter((a) => !(a.record.kind === 'folder' && !a.record.deletedAt))
         const groups = [
@@ -257,7 +275,6 @@ export class SyncEngine {
             }
           }
         }
-        if (outgoingError) break
       }
     } catch (e) {
       outgoingError = e
@@ -321,6 +338,7 @@ export class SyncEngine {
     if (outgoingError) throw outgoingError
     this.retries = 0
     const pending = await this.db.outbox.count()
+    this.hasRemainingOutbox = pending > 0
     if (!pending) {
       this.lastSyncedAt = Date.now()
       try {
